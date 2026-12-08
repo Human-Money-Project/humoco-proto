@@ -1369,7 +1369,7 @@ pub struct MigrationCert {
     pub anchor_id: [u8; 32],
     /// Full Genesis Revision-1 manifest; required strictly on step `1 -> 2`, `None` for all later steps.
     pub genesis_manifest: Option<Box<AnchorManifest>>,
-    /// Verified proposal authorizing the new committee & successors.
+    /// Verified proposal authorizing the new committee.
     pub proposal: MigrationProposal,
     /// Union state commitment acknowledged by every target server.
     #[serde(with = "serde_hex_32")]
@@ -1515,7 +1515,7 @@ impl MigrationCert {
 pub struct ChainVerificationReport {
     /// Verified immutable Genesis revision-1 `anchor_id`.
     pub anchor_id: [u8; 32],
-    /// `true` if any rotation shrunk a co-signer slot without co-signature / replacement.
+    /// `true` if any rotation shrunk a co-signer slot without co-signature.
     pub cosigner_protection_reduced: bool,
     /// Ordered valid `LockCommittee` snapshots across revisions `1..=manifest.revision`.
     pub historical_committees: Vec<LockCommittee>,
@@ -1997,7 +1997,7 @@ mod tests {
         let (rev2, reduced12) = cert12.verify_step(&anchor_id, &rev1).unwrap();
         assert!(!reduced12);
 
-        // Step 2 -> 3: Creator drops lost Cosigner(0) slot s5 (no C0 successor remains)
+        // Step 2 -> 3: Creator drops lost Cosigner(0) slot s5 without co-signature
         // Must preserve threshold invariant, forbid Creator expansion, and flag cosigner_protection_reduced
         let mut prop_rev3 = MigrationProposal {
             anchor_id,

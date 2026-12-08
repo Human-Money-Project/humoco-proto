@@ -18,7 +18,7 @@ pub const MAX_SERVER_URL_LEN: usize = 2048;
 /// Maximum number of co-signers supported per voucher anchor manifest.
 pub const MAX_COSIGNERS: usize = 32;
 
-/// Role responsible for nominating a committee or successor server (`SPEC.md` §6.3).
+/// Role responsible for nominating a committee server (`SPEC.md` §6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NominatedBy {
