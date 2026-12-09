@@ -434,12 +434,12 @@ impl MigrationVeto {
     }
 
     /// Verifies that `vetoer_pub` is a legitimate active authority (Creator or a co-signer holding
-    /// at least one active seat in `manifest`), distinct from the proposer, and that `sig` validates
-    /// cleanly over `self.digest()`.
+    /// at least one active seat in `manifest`), distinct from the proposer and any co-signer that
+    /// already co-signed `proposal`, and that `sig` validates cleanly over `self.digest()`.
     pub fn verify(
         &self,
         manifest: &AnchorManifest,
-        proposer_initiator: &ProposalInitiator,
+        proposal: &MigrationProposal,
     ) -> Result<(), &'static str> {
         if self.vetoed_at == 0 {
             return Err("veto timestamp must be positive");
@@ -459,7 +459,7 @@ impl MigrationVeto {
         {
             return Err("inactive cosigner with zero seats cannot veto");
         }
-        match *proposer_initiator {
+        match proposal.initiator {
             ProposalInitiator::Creator if is_creator => {
                 return Err("creator cannot veto creator's own proposal");
             }
@@ -469,6 +469,14 @@ impl MigrationVeto {
                 return Err("cosigner cannot veto cosigner's own proposal");
             }
             _ => {}
+        }
+        if !is_creator
+            && proposal
+                .cosigner_cosigs
+                .iter()
+                .any(|c| Some(c.cosigner_index) == cosigner_idx)
+        {
+            return Err("cosigner cannot veto a proposal it co-signed");
         }
         let digest = self.digest();
         if !verify_ed25519_strict(&self.vetoer_pub, &digest, &self.sig) {
@@ -1244,6 +1252,9 @@ pub fn resolve_import_union(
                 let parent_eh = *parent_entry_hashes
                     .get(eh)
                     .ok_or("imported entry missing verified parent entry hash")?;
+                // DESIGN INTENT (#14): Cross-slot post-rotation conflicts are intentionally not
+                // indexed across distinct slots; prevented by Law 2 active-revision checks +
+                // causal parent binding.
                 // `live_by_slot` visits slots in ascending order, so `.or_insert` stores min(slot).
                 output_claims
                     .entry((parent_eh, e.output_branch))
@@ -2000,7 +2011,7 @@ mod tests {
             .sign(&veto_creator_signed.digest())
             .to_bytes();
         assert_eq!(
-            veto_creator_signed.verify(&rev1, &evil_prop.initiator),
+            veto_creator_signed.verify(&rev1, &evil_prop),
             Err("creator cannot veto creator's own proposal")
         );
 
@@ -2013,7 +2024,7 @@ mod tests {
             sig: [0; 64],
         };
         veto_by_g0.sig = g0_mig_sk.sign(&veto_by_g0.digest()).to_bytes();
-        assert!(veto_by_g0.verify(&rev1, &evil_prop.initiator).is_ok());
+        assert!(veto_by_g0.verify(&rev1, &evil_prop).is_ok());
 
         // Step 1 -> 2: Creator + Cosigner(0) co-sign replacing s3 with s5
         let mut prop_rev2 = MigrationProposal {
@@ -6341,7 +6352,7 @@ mod tests {
         };
         zombie_veto_g0.sig = g0_mig_sk.sign(&zombie_veto_g0.digest()).to_bytes();
         assert_eq!(
-            zombie_veto_g0.verify(&rev2, &p23.initiator),
+            zombie_veto_g0.verify(&rev2, &p23),
             Err("inactive cosigner with zero seats cannot veto")
         );
 
@@ -6354,7 +6365,7 @@ mod tests {
             sig: [0; 64],
         };
         creator_veto.sig = creator_mig_sk.sign(&creator_veto.digest()).to_bytes();
-        assert!(creator_veto.verify(&rev2, &p23.initiator).is_ok());
+        assert!(creator_veto.verify(&rev2, &p23).is_ok());
 
         // Sanity: in Rev 3 after takeover (where Creator has 0 seats), G1 remains active cosigner, while
         // a removed 0-seat cosigner remains blocked even against Creator-initiated proposals.
@@ -6372,9 +6383,80 @@ mod tests {
         };
         p_c.proposer_sig = creator_mig_sk.sign(&p_c.core_digest().unwrap()).to_bytes();
         assert_eq!(
-            zombie_veto_g0.verify(&rev2, &p_c.initiator),
+            zombie_veto_g0.verify(&rev2, &p_c),
             Err("inactive cosigner with zero seats cannot veto")
         );
         let _ = sk4;
+    }
+
+    #[test]
+    fn cosigning_cosigner_cannot_veto_proposal_it_cosigned() {
+        let creator_mig_sk = SigningKey::from_bytes(&[91; 32]);
+        let g0_mig_sk = SigningKey::from_bytes(&[92; 32]);
+        let g1_mig_sk = SigningKey::from_bytes(&[93; 32]);
+        let (s1, _sk1, _) = make_server(191, NominatedBy::Creator);
+        let (s2, _sk2, _) = make_server(192, NominatedBy::Cosigner(0));
+        let (s3, _sk3, _) = make_server(193, NominatedBy::Cosigner(1));
+        let q = encode_quarter(2031, 4).unwrap();
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2.clone(), s3],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![
+                    g0_mig_sk.verifying_key().to_bytes(),
+                    g1_mig_sk.verifying_key().to_bytes(),
+                ],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid = rev1.rev1_anchor_id().unwrap();
+        let mut prop = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1, s2],
+            retain_until_quarter: q,
+            proposed_at: 1_762_800_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
+            cosigner_cosigs: vec![],
+        };
+        let d = prop.core_digest().unwrap();
+        prop.proposer_sig = creator_mig_sk.sign(&d).to_bytes();
+        prop.cosigner_cosigs = vec![CosignerCosig {
+            cosigner_index: 0,
+            sig: g0_mig_sk.sign(&d).to_bytes(),
+        }];
+
+        let mut veto_by_cosigner_g0 = MigrationVeto {
+            anchor_id: aid,
+            from_rev: 1,
+            proposal_hash: d,
+            vetoer_pub: g0_mig_sk.verifying_key().to_bytes(),
+            vetoed_at: 1_762_800_100,
+            sig: [0; 64],
+        };
+        veto_by_cosigner_g0.sig = g0_mig_sk.sign(&veto_by_cosigner_g0.digest()).to_bytes();
+        assert_eq!(
+            veto_by_cosigner_g0.verify(&rev1, &prop),
+            Err("cosigner cannot veto a proposal it co-signed")
+        );
+
+        // Non-signing active cosigner G1 can still veto.
+        let mut veto_by_g1 = MigrationVeto {
+            anchor_id: aid,
+            from_rev: 1,
+            proposal_hash: d,
+            vetoer_pub: g1_mig_sk.verifying_key().to_bytes(),
+            vetoed_at: 1_762_800_200,
+            sig: [0; 64],
+        };
+        veto_by_g1.sig = g1_mig_sk.sign(&veto_by_g1.digest()).to_bytes();
+        assert!(veto_by_g1.verify(&rev1, &prop).is_ok());
     }
 }

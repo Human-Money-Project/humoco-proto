@@ -248,11 +248,16 @@ impl EquivocationProof {
     }
 }
 
-/// Evaluates merchant PoS checkout receipts exclusively via the Green-Rule (Concept §5.3):
+/// Evaluates merchant PoS checkout receipts via Byzantine-tolerant per-server exclusion and the
+/// Green-Rule (Concept §5.3):
 ///
-/// - Any validly signed `ConflictSeen` or conflicting `FirstWrite` from a committee member on
-///   `expected_slot` immediately yields [`CheckoutVerdict::Red`].
-/// - Otherwise, [`CheckoutVerdict::Green`] iff distinct valid `FirstWrite` receipts reach `Q` AND
+/// - Competing `FirstWrite` quorums (`>= Q`) immediately yield [`CheckoutVerdict::Red`].
+/// - Individual Byzantine servers (wrong `retain_until_quarter`, self-equivocation, or
+///   self-contradiction on the same `(slot, manifest_revision)`) are excluded per-server so one
+///   rogue minority server cannot DoS an honest trusted quorum.
+/// - Any remaining non-excluded `ConflictSeen` or conflicting `FirstWrite` reaching `>= Q` distinct
+///   servers OR coming from at least one `trusted_servers` member yields [`CheckoutVerdict::Red`].
+/// - Otherwise, [`CheckoutVerdict::Green`] iff remaining clean `FirstWrite` receipts reach `Q` AND
 ///   at least `N - Q + 1` of them are from `trusted_servers`.
 /// - All other cases yield [`CheckoutVerdict::Yellow`].
 pub fn evaluate_checkout(
@@ -327,49 +332,102 @@ fn evaluate_checkout_inner(
         }
     }
 
-    let mut seen_first_write: HashSet<LockPubKey> = HashSet::with_capacity(committee.members.len());
-
-    for receipt in receipts {
-        if !committee.contains(&receipt.lock_pub)
-            || receipt.slot != *expected_slot
-            || receipt.recipient_nonce == [0u8; 32]
-            || (receipt.kind == LockReceiptKind::FirstWrite && receipt.write_seq == 0)
-            || receipt.manifest_revision == 0
-            || decode_quarter(receipt.retain_until_quarter).is_err()
-        {
-            continue;
-        }
-
-        if let Some(p) = policy {
-            if receipt.manifest_revision != p.manifest_revision
-                || receipt.bucket != derive_bucket(p.anchor_id, &receipt.lock_pub)
+    let valid_receipts: Vec<&LockReceipt> = receipts
+        .iter()
+        .filter(|receipt| {
+            if !committee.contains(&receipt.lock_pub)
+                || receipt.slot != *expected_slot
+                || receipt.recipient_nonce == [0u8; 32]
+                || (receipt.kind == LockReceiptKind::FirstWrite && receipt.write_seq == 0)
+                || receipt.manifest_revision == 0
+                || decode_quarter(receipt.retain_until_quarter).is_err()
             {
-                continue;
+                return false;
             }
-        }
+            if let Some(p) = policy {
+                if receipt.manifest_revision != p.manifest_revision
+                    || receipt.bucket != derive_bucket(p.anchor_id, &receipt.lock_pub)
+                {
+                    return false;
+                }
+            }
+            receipt.verify_signature()
+        })
+        .collect();
 
-        if !receipt.verify_signature() {
+    // Step 1 (before per-server exclusion): Dual-QC / competing FirstWrite quorum on this slot.
+    let mut by_branch: std::collections::HashMap<([u8; 32], [u8; 32]), HashSet<LockPubKey>> =
+        std::collections::HashMap::new();
+    for receipt in &valid_receipts {
+        if receipt.kind != LockReceiptKind::FirstWrite {
             continue;
         }
-
-        if receipt.kind == LockReceiptKind::ConflictSeen {
-            return CheckoutVerdict::Red;
-        }
-
         if let Some(p) = policy {
             if receipt.retain_until_quarter != p.manifest_retain_until_quarter
                 || !retention_covers(p.init_deletable_at_ms, receipt.retain_until_quarter)
             {
-                return CheckoutVerdict::Red;
+                continue;
             }
         }
-
-        if receipt.child_lock != *expected_child_lock || receipt.entry_hash != *expected_entry_hash
+        by_branch
+            .entry((receipt.child_lock, receipt.entry_hash))
+            .or_default()
+            .insert(receipt.lock_pub);
+    }
+    let threshold = usize::from(committee.threshold);
+    for ((child_lock, entry_hash), pubs) in by_branch {
+        if pubs.len() >= threshold
+            && (child_lock != *expected_child_lock || entry_hash != *expected_entry_hash)
         {
             return CheckoutVerdict::Red;
         }
+    }
 
+    // Step 2: Build per-server exclusion set (wrong retain_until_quarter, self-equivocation, or
+    // self-contradiction across receipts on the same `(lock_pub, manifest_revision)`).
+    type ServerRevKey = (LockPubKey, u64);
+    type ClaimSummary = (LockReceiptKind, [u8; 32], [u8; 32]);
+    let mut excluded_pubs: HashSet<LockPubKey> = HashSet::new();
+    let mut seen_claims_by_server: std::collections::HashMap<ServerRevKey, ClaimSummary> =
+        std::collections::HashMap::new();
+    for receipt in &valid_receipts {
+        if let Some(p) = policy {
+            if receipt.retain_until_quarter != p.manifest_retain_until_quarter
+                || !retention_covers(p.init_deletable_at_ms, receipt.retain_until_quarter)
+            {
+                excluded_pubs.insert(receipt.lock_pub);
+            }
+        }
+        let claim = (receipt.kind, receipt.child_lock, receipt.entry_hash);
+        if let Some(prev) = seen_claims_by_server.insert((receipt.lock_pub, receipt.manifest_revision), claim) {
+            if prev != claim {
+                excluded_pubs.insert(receipt.lock_pub);
+            }
+        }
+    }
+
+    // Step 3: Evaluate remaining non-excluded servers.
+    let mut seen_first_write: HashSet<LockPubKey> = HashSet::with_capacity(committee.members.len());
+    let mut conflicting_pubs: HashSet<LockPubKey> = HashSet::with_capacity(committee.members.len());
+    for receipt in &valid_receipts {
+        if excluded_pubs.contains(&receipt.lock_pub) {
+            continue;
+        }
+        if receipt.kind == LockReceiptKind::ConflictSeen
+            || receipt.child_lock != *expected_child_lock
+            || receipt.entry_hash != *expected_entry_hash
+        {
+            conflicting_pubs.insert(receipt.lock_pub);
+            continue;
+        }
         seen_first_write.insert(receipt.lock_pub);
+    }
+
+    let trusted_conflict = conflicting_pubs
+        .iter()
+        .any(|pk| trusted_servers.contains(pk));
+    if conflicting_pubs.len() >= threshold || trusted_conflict {
+        return CheckoutVerdict::Red;
     }
 
     let ok_count = seen_first_write.len();
@@ -378,7 +436,7 @@ fn evaluate_checkout_inner(
         .filter(|pk| trusted_servers.contains(*pk))
         .count();
 
-    if ok_count >= usize::from(committee.threshold) && trusted_count >= committee.needed_trusted() {
+    if ok_count >= threshold && trusted_count >= committee.needed_trusted() {
         CheckoutVerdict::Green
     } else {
         CheckoutVerdict::Yellow
@@ -675,9 +733,20 @@ mod tests {
             CheckoutVerdict::Red
         );
 
-        // Receipt claiming shorter quarter than manifest fails retention -> Red
+        // Single server with shorter quarter than manifest is excluded per-server -> Yellow (< Q)
+        // when only 1 clean receipt remains, and Green when 2 clean trusted servers confirm.
         let short_r1 = make_signed_receipt(
             &keys[1],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            [0x01; 32],
+            1,
+            q_2031_q1,
+        );
+        let short_r2 = make_signed_receipt(
+            &keys[2],
             LockReceiptKind::FirstWrite,
             &anchor_id,
             slot,
@@ -700,7 +769,22 @@ mod tests {
                 &[r0.clone(), short_r1],
                 &pubs
             ),
-            CheckoutVerdict::Red
+            CheckoutVerdict::Yellow
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &[0x01; 32],
+                covered_ms,
+                q_2031_q2,
+                1,
+                &[r0.clone(), r1.clone(), short_r2],
+                &pubs
+            ),
+            CheckoutVerdict::Green
         );
 
         // Matching covered retention -> Green
@@ -1207,6 +1291,22 @@ mod tests {
             ),
             CheckoutVerdict::Red
         );
+        // Untrusted minority mismatch cannot DoS full trusted Green quorum; when trusted it IS Red.
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_ok,
+                covered_ms,
+                q,
+                1,
+                &[fw0_ok.clone(), fw1_ok.clone(), fw2_untrusted_bad.clone()],
+                &trusted_subset
+            ),
+            CheckoutVerdict::Green
+        );
         assert_eq!(
             evaluate_checkout_with_policy(
                 &committee,
@@ -1218,7 +1318,7 @@ mod tests {
                 q,
                 1,
                 &[fw0_ok, fw1_ok, fw2_untrusted_bad],
-                &trusted_subset
+                &pubs
             ),
             CheckoutVerdict::Red
         );
@@ -1406,5 +1506,224 @@ mod tests {
             ],
         };
         assert!(qc_rev2.verify_active(&rev2, &anchor_id).is_ok());
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn byzantine_checkout_fixture() -> (
+        Vec<SigningKey>,
+        Vec<LockPubKey>,
+        LockCommittee,
+        [u8; 32],
+        [u8; 32],
+        [u8; 32],
+        [u8; 32],
+        [u8; 32],
+        u16,
+        u64,
+        LockReceipt,
+        LockReceipt,
+    ) {
+        let keys: Vec<SigningKey> = (70u8..73u8)
+            .map(|i| SigningKey::from_bytes(&[i; 32]))
+            .collect();
+        let pubs: Vec<LockPubKey> = keys
+            .iter()
+            .map(|sk| sk.verifying_key().to_bytes())
+            .collect();
+        let committee = LockCommittee {
+            members: pubs.clone(),
+            threshold: 2,
+        };
+        let anchor_id = [0x81; 32];
+        let slot = [0x82; 32];
+        let child_a = [0x83; 32];
+        let eh_a = [0x85; 32];
+        let q = encode_quarter(2031, 2).unwrap();
+        let covered_ms = 1_893_456_000_000;
+        let fw0 = make_signed_receipt(
+            &keys[0],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_a,
+            1,
+            q,
+        );
+        let fw1 = make_signed_receipt(
+            &keys[1],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_a,
+            1,
+            q,
+        );
+        (
+            keys, pubs, committee, anchor_id, slot, child_a, eh_a, [0x84; 32], q, covered_ms, fw0,
+            fw1,
+        )
+    }
+
+    #[test]
+    fn evaluate_checkout_excludes_wrong_quarter_server() {
+        let (keys, pubs, committee, anchor_id, slot, child_a, eh_a, _child_b, q, covered_ms, fw0, fw1) =
+            byzantine_checkout_fixture();
+        let trusted_subset = vec![pubs[0], pubs[1]];
+        let wrong_q_2 = make_signed_receipt(
+            &keys[2],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_a,
+            1,
+            encode_quarter(2031, 3).unwrap(),
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_a,
+                covered_ms,
+                q,
+                1,
+                &[fw0, fw1, wrong_q_2],
+                &trusted_subset
+            ),
+            CheckoutVerdict::Green
+        );
+    }
+
+    #[test]
+    fn evaluate_checkout_ignores_untrusted_bare_conflict_but_honors_trusted() {
+        let (keys, pubs, committee, anchor_id, slot, child_a, eh_a, child_b, q, covered_ms, fw0, fw1) =
+            byzantine_checkout_fixture();
+        let trusted_subset = vec![pubs[0], pubs[1]];
+        let cs2 = make_signed_receipt(
+            &keys[2],
+            LockReceiptKind::ConflictSeen,
+            &anchor_id,
+            slot,
+            child_b,
+            [0x86; 32],
+            1,
+            q,
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_a,
+                covered_ms,
+                q,
+                1,
+                &[fw0.clone(), fw1.clone(), cs2.clone()],
+                &trusted_subset
+            ),
+            CheckoutVerdict::Green
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_a,
+                covered_ms,
+                q,
+                1,
+                &[fw0.clone(), cs2.clone()],
+                &trusted_subset
+            ),
+            CheckoutVerdict::Yellow
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_a,
+                covered_ms,
+                q,
+                1,
+                &[fw0, fw1, cs2],
+                &pubs
+            ),
+            CheckoutVerdict::Red
+        );
+    }
+
+    #[test]
+    fn evaluate_checkout_excludes_self_equivocator_and_catches_dual_qc() {
+        let (keys, pubs, committee, anchor_id, slot, child_a, eh_a, child_b, q, covered_ms, fw0, fw1) =
+            byzantine_checkout_fixture();
+        let eh_b = [0x86; 32];
+        let eq0 = make_signed_receipt(
+            &keys[0],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_b,
+            eh_b,
+            1,
+            q,
+        );
+        let fw2 = make_signed_receipt(
+            &keys[2],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_a,
+            eh_a,
+            1,
+            q,
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_a,
+                covered_ms,
+                q,
+                1,
+                &[fw0.clone(), eq0.clone(), fw1.clone(), fw2],
+                &pubs
+            ),
+            CheckoutVerdict::Green
+        );
+        let fw1_b = make_signed_receipt(
+            &keys[1],
+            LockReceiptKind::FirstWrite,
+            &anchor_id,
+            slot,
+            child_b,
+            eh_b,
+            1,
+            q,
+        );
+        assert_eq!(
+            evaluate_checkout_with_policy(
+                &committee,
+                &anchor_id,
+                &slot,
+                &child_a,
+                &eh_a,
+                covered_ms,
+                q,
+                1,
+                &[fw0, eq0, fw1, fw1_b],
+                &pubs
+            ),
+            CheckoutVerdict::Red
+        );
     }
 }
