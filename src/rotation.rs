@@ -121,22 +121,23 @@ impl MigrationProposal {
         Ok(Sha256::digest(&buf).into())
     }
 
-    /// Verifies structural validity, authority signatures, retention invariance, and
-    /// nomination-binding rules against `prev_manifest` for `expected_anchor_id`.
-    pub fn verify_against_manifest(
+    /// Verifies structural validity, active-initiator authorization, retention invariance, and all
+    /// attached co-signer signatures against `prev_manifest` WITHOUT requiring full
+    /// nomination-binding unanimity (for incremental multi-cosigner draft collection).
+    pub fn verify_draft_against_manifest(
         &self,
         expected_anchor_id: &[u8; 32],
         prev_manifest: &AnchorManifest,
-    ) -> Result<NominationCheckOutcome, &'static str> {
+    ) -> Result<(), &'static str> {
         prev_manifest.verify_anchor_id(expected_anchor_id)?;
-        self.verify_against_verified_manifest(expected_anchor_id, prev_manifest)
+        self.verify_draft_against_verified_manifest(expected_anchor_id, prev_manifest)
     }
 
-    pub(crate) fn verify_against_verified_manifest(
+    pub(crate) fn verify_draft_against_verified_manifest(
         &self,
         expected_anchor_id: &[u8; 32],
         prev_manifest: &AnchorManifest,
-    ) -> Result<NominationCheckOutcome, &'static str> {
+    ) -> Result<(), &'static str> {
         prev_manifest.validate_local()?;
         if self.anchor_id != *expected_anchor_id {
             return Err("proposal anchor_id mismatch");
@@ -199,7 +200,26 @@ impl MigrationProposal {
                 return Err("invalid cosigner cosig");
             }
         }
+        Ok(())
+    }
 
+    /// Verifies structural validity, authority signatures, retention invariance, and
+    /// nomination-binding rules against `prev_manifest` for `expected_anchor_id`.
+    pub fn verify_against_manifest(
+        &self,
+        expected_anchor_id: &[u8; 32],
+        prev_manifest: &AnchorManifest,
+    ) -> Result<NominationCheckOutcome, &'static str> {
+        prev_manifest.verify_anchor_id(expected_anchor_id)?;
+        self.verify_against_verified_manifest(expected_anchor_id, prev_manifest)
+    }
+
+    pub(crate) fn verify_against_verified_manifest(
+        &self,
+        expected_anchor_id: &[u8; 32],
+        prev_manifest: &AnchorManifest,
+    ) -> Result<NominationCheckOutcome, &'static str> {
+        self.verify_draft_against_verified_manifest(expected_anchor_id, prev_manifest)?;
         verify_nomination_binding(prev_manifest, self)
     }
 }
@@ -413,16 +433,18 @@ impl MigrationVeto {
         hasher.finalize().into()
     }
 
-    /// Verifies that `vetoer_pub` is a legitimate authority distinct from the proposer and that
-    /// `sig` validates cleanly over `self.digest()`.
+    /// Verifies that `vetoer_pub` is a legitimate active authority (Creator or a co-signer holding
+    /// at least one active seat in `manifest`), distinct from the proposer, and that `sig` validates
+    /// cleanly over `self.digest()`.
     pub fn verify(
         &self,
-        authority: &AnchorAuthority,
+        manifest: &AnchorManifest,
         proposer_initiator: &ProposalInitiator,
     ) -> Result<(), &'static str> {
         if self.vetoed_at == 0 {
             return Err("veto timestamp must be positive");
         }
+        let authority = &manifest.authority;
         let is_creator = self.vetoer_pub == authority.creator_mig_pub;
         let cosigner_idx = authority
             .cosigner_mig_pubs
@@ -431,6 +453,11 @@ impl MigrationVeto {
             .map(|i| i as u8);
         if !is_creator && cosigner_idx.is_none() {
             return Err("vetoer_pub is not an authority in manifest");
+        }
+        if !is_creator
+            && cosigner_idx.is_some_and(|idx| !manifest.active_cosigner_indices().contains(&idx))
+        {
+            return Err("inactive cosigner with zero seats cannot veto");
         }
         match *proposer_initiator {
             ProposalInitiator::Creator if is_creator => {
@@ -921,9 +948,13 @@ pub fn resolve_import_union(
     let f_both = active_committee
         .byzantine_tolerance()
         .min(active_committee.crash_tolerance());
+    let order_idx = usize::from(active_committee.threshold)
+        .saturating_sub(1)
+        .min(export_conflict_origins.len().saturating_sub(1 + f_both));
+    let dual_qc_min_votes = order_idx + 1;
     let inherited_dual_qc_slots: HashSet<[u8; 32]> = export_dual_qc_votes
         .into_iter()
-        .filter_map(|(slot, votes)| (votes > f_both).then_some(slot))
+        .filter_map(|(slot, votes)| (votes >= dual_qc_min_votes).then_some(slot))
         .collect();
     let mut slot_origin_revs: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     for slot in verified_slots.keys() {
@@ -932,8 +963,7 @@ pub fn resolve_import_union(
             .map(|m| m.get(slot).copied().unwrap_or(active_manifest.revision))
             .collect();
         votes.sort_unstable();
-        let idx = votes.len().saturating_sub(1 + f_both);
-        slot_origin_revs.insert(*slot, votes[idx]);
+        slot_origin_revs.insert(*slot, votes[order_idx]);
     }
 
     let mut committees_by_rev: BTreeMap<u64, LockCommittee> = BTreeMap::new();
@@ -965,15 +995,12 @@ pub fn resolve_import_union(
         })
     };
 
-    let entry_max_valid_qc_rev = |slot: [u8; 32], entry: &LockEntry, eh: [u8; 32]| -> Option<u64> {
-        let origin_rev = slot_origin_revs
-            .get(&slot)
-            .copied()
-            .unwrap_or(active_manifest.revision);
-        (origin_rev..=active_manifest.revision)
-            .rev()
-            .find(|&r| entry_has_qc_at_rev(slot, entry, eh, r))
-    };
+    let entry_max_valid_qc_rev_from =
+        |slot: [u8; 32], entry: &LockEntry, eh: [u8; 32], origin_rev: u64| -> Option<u64> {
+            (origin_rev..=active_manifest.revision)
+                .rev()
+                .find(|&r| entry_has_qc_at_rev(slot, entry, eh, r))
+        };
 
     let mut post_qc_entries: Vec<(u32, [u8; 32], [u8; 32], LockEntry)> = Vec::new();
     let mut dual_qc_slots: HashSet<[u8; 32]> = HashSet::new();
@@ -1033,6 +1060,23 @@ pub fn resolve_import_union(
     type BranchKey = ([u8; 32], u8);
     type QcBranchCandidate = (u64, BTreeSet<[u8; 32]>);
     post_qc_entries.sort_by_key(|(d, s, eh, _)| (*d, *s, *eh));
+    let mut branch_origin_revs: BTreeMap<BranchKey, u64> = BTreeMap::new();
+    for (_d, slot, eh, entry) in &post_qc_entries {
+        if entry.depth > 0 {
+            if let Some(parents) = matched_parents.get(eh) {
+                let s_rev = slot_origin_revs
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(active_manifest.revision);
+                for &p_eh in parents {
+                    branch_origin_revs
+                        .entry((p_eh, entry.output_branch))
+                        .and_modify(|min_r| *min_r = (*min_r).min(s_rev))
+                        .or_insert(s_rev);
+                }
+            }
+        }
+    }
     let mut branch_has_inherited_dual_qc: HashSet<BranchKey> = HashSet::new();
     let mut qc_branch_candidates: BTreeMap<BranchKey, QcBranchCandidate> = BTreeMap::new();
     for (_d, slot, eh, entry) in &post_qc_entries {
@@ -1043,8 +1087,14 @@ pub fn resolve_import_union(
                         branch_has_inherited_dual_qc.insert((p_eh, entry.output_branch));
                     }
                 }
-                if let Some(qc_rev) = entry_max_valid_qc_rev(*slot, entry, *eh) {
-                    for &p_eh in parents {
+                for &p_eh in parents {
+                    let branch_origin = branch_origin_revs
+                        .get(&(p_eh, entry.output_branch))
+                        .copied()
+                        .unwrap_or(active_manifest.revision);
+                    if let Some(qc_rev) =
+                        entry_max_valid_qc_rev_from(*slot, entry, *eh, branch_origin)
+                    {
                         qc_branch_candidates
                             .entry((p_eh, entry.output_branch))
                             .and_modify(|(best_rev, slots)| {
@@ -1950,7 +2000,7 @@ mod tests {
             .sign(&veto_creator_signed.digest())
             .to_bytes();
         assert_eq!(
-            veto_creator_signed.verify(&rev1.authority, &evil_prop.initiator),
+            veto_creator_signed.verify(&rev1, &evil_prop.initiator),
             Err("creator cannot veto creator's own proposal")
         );
 
@@ -1963,9 +2013,7 @@ mod tests {
             sig: [0; 64],
         };
         veto_by_g0.sig = g0_mig_sk.sign(&veto_by_g0.digest()).to_bytes();
-        assert!(veto_by_g0
-            .verify(&rev1.authority, &evil_prop.initiator)
-            .is_ok());
+        assert!(veto_by_g0.verify(&rev1, &evil_prop.initiator).is_ok());
 
         // Step 1 -> 2: Creator + Cosigner(0) co-sign replacing s3 with s5
         let mut prop_rev2 = MigrationProposal {
@@ -5790,5 +5838,543 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn b_03_resolve_import_union_2of3_full_committee_heals_carried_rev1_despite_1_byz() {
+        let (anchor_id, q, creator_mig_sk, rev2, sks) =
+            build_two_rev_test_chain(2, 3, 2, &[151, 152, 153]);
+        let prop_2_to_3 =
+            make_signed_creator_prop_2_to_3(anchor_id, q, 2, rev2.servers.clone(), &creator_mig_sk);
+        let prop_hash = prop_2_to_3.core_digest().unwrap();
+        let sk_r = SigningKey::from_bytes(&[154; 32]);
+        let sk_p = SigningKey::from_bytes(&[155; 32]);
+        let sk_a = SigningKey::from_bytes(&[156; 32]);
+        let sk_b = SigningKey::from_bytes(&[157; 32]);
+        let slot_p = derive_slot(&anchor_id, &[0x71; 32]);
+        let slot_a = derive_slot(&anchor_id, &[0x72; 32]);
+        let slot_b = derive_slot(&anchor_id, &[0x73; 32]);
+        let ep = make_test_entry(
+            anchor_id,
+            slot_p,
+            [0; 32],
+            0,
+            0,
+            0x71,
+            &sk_r,
+            &sk_p,
+            None,
+            Some(&creator_mig_sk),
+        );
+        let ea = make_test_entry(
+            anchor_id, slot_a, slot_p, 0, 1, 0x72, &sk_p, &sk_a, None, None,
+        );
+        let eb = make_test_entry(
+            anchor_id, slot_b, slot_p, 0, 1, 0x73, &sk_p, &sk_b, None, None,
+        );
+
+        let exp_m1 = make_conflict_snap_export(
+            &sks[0],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep.clone()],
+            vec![
+                (1, ConflictProvenance::RootConflict, vec![ea.clone()]),
+                (1, ConflictProvenance::RootConflict, vec![eb.clone()]),
+            ],
+        );
+        let exp_m2 = make_conflict_snap_export(
+            &sks[1],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep.clone()],
+            vec![
+                (1, ConflictProvenance::RootConflict, vec![ea.clone()]),
+                (1, ConflictProvenance::RootConflict, vec![eb.clone()]),
+            ],
+        );
+        // 1 Byzantine server omits the conflict (or exports Single) -> unwrap_or(active_manifest.revision = 2)
+        let exp_c_byz = make_conflict_snap_export(
+            &sks[2],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep, ea.clone()],
+            vec![],
+        );
+        let qc_rev1_a = QuorumCertificate {
+            slot: ea.slot,
+            child_lock: ea.child_lock,
+            receipts: [0, 1]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &ea, 1))
+                .collect(),
+        };
+        let union = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &[exp_m1, exp_m2, exp_c_byz],
+            &[qc_rev1_a],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            union.slots.get(&slot_a),
+            Some(&ResolvedSlot::Single(Box::new(ea))),
+            "#3a: carried Rev-1 conflict in 2-of-3 with 3 snapshots MUST heal via QC_rev1 despite 1 Byzantine omit"
+        );
+        assert!(
+            !union.slots.contains_key(&slot_b),
+            "#3a: losing sibling slot must be pruned once winner heals"
+        );
+    }
+
+    #[test]
+    fn b_03_stage2b_promoted_branch_keeps_min_branch_origin_rev() {
+        let (anchor_id, q, creator_mig_sk, rev2, sks) =
+            build_two_rev_test_chain(2, 3, 2, &[161, 162, 163]);
+        let prop_2_to_3 =
+            make_signed_creator_prop_2_to_3(anchor_id, q, 2, rev2.servers.clone(), &creator_mig_sk);
+        let prop_hash = prop_2_to_3.core_digest().unwrap();
+        let sk_r = SigningKey::from_bytes(&[164; 32]);
+        let sk_p = SigningKey::from_bytes(&[165; 32]);
+        let sk_a = SigningKey::from_bytes(&[166; 32]);
+        let sk_b = SigningKey::from_bytes(&[167; 32]);
+        let slot_p = derive_slot(&anchor_id, &[0x81; 32]);
+        let slot_carol = derive_slot(&anchor_id, &[0x82; 32]);
+        let slot_mallory = derive_slot(&anchor_id, &[0x83; 32]);
+        let ep = make_test_entry(
+            anchor_id,
+            slot_p,
+            [0; 32],
+            0,
+            0,
+            0x81,
+            &sk_r,
+            &sk_p,
+            None,
+            Some(&creator_mig_sk),
+        );
+        // Competing child slots on same (parent_eh, output_branch = 0):
+        let ea = make_test_entry(
+            anchor_id, slot_carol, slot_p, 0, 1, 0x82, &sk_p, &sk_a, None, None,
+        );
+        let eb = make_test_entry(
+            anchor_id,
+            slot_mallory,
+            slot_p,
+            0,
+            1,
+            0x83,
+            &sk_p,
+            &sk_b,
+            None,
+            None,
+        );
+
+        // Honest servers already legally healed slot_carol via can_promote_single (exported Single),
+        // while slot_mallory remained in LOCK_CONFLICTS(origin_rev = 1).
+        let mk_exp = |sk: &SigningKey| {
+            make_conflict_snap_export(
+                sk,
+                anchor_id,
+                2,
+                q,
+                prop_hash,
+                vec![ep.clone(), ea.clone()],
+                vec![(1, ConflictProvenance::RootConflict, vec![eb.clone()])],
+            )
+        };
+        let exports = vec![mk_exp(&sks[0]), mk_exp(&sks[1]), mk_exp(&sks[2])];
+        let qc_rev1_carol = QuorumCertificate {
+            slot: ea.slot,
+            child_lock: ea.child_lock,
+            receipts: [0, 1]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &ea, 1))
+                .collect(),
+        };
+        let union = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &exports,
+            &[qc_rev1_carol],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            union.slots.get(&slot_carol),
+            Some(&ResolvedSlot::Single(Box::new(ea))),
+            "#3b: promoted Single slot_carol must stay Single when QC_rev1(carol) beats competing RootConflict(origin=1)"
+        );
+        assert!(
+            !union.slots.contains_key(&slot_mallory),
+            "#3b: competing slot_mallory must be pruned cleanly without un-healing slot_carol"
+        );
+    }
+
+    #[test]
+    fn b_03_single_byz_cannot_brick_2of3_into_dual_qc_locked() {
+        let (anchor_id, q, creator_mig_sk, rev2, sks) =
+            build_two_rev_test_chain(2, 3, 2, &[171, 172, 173]);
+        let prop_2_to_3 =
+            make_signed_creator_prop_2_to_3(anchor_id, q, 2, rev2.servers.clone(), &creator_mig_sk);
+        let prop_hash = prop_2_to_3.core_digest().unwrap();
+        let sk_r = SigningKey::from_bytes(&[174; 32]);
+        let sk_p = SigningKey::from_bytes(&[175; 32]);
+        let sk_a = SigningKey::from_bytes(&[176; 32]);
+        let sk_b = SigningKey::from_bytes(&[177; 32]);
+        let slot_p = derive_slot(&anchor_id, &[0x91; 32]);
+        let slot_a = derive_slot(&anchor_id, &[0x92; 32]);
+        let slot_b = derive_slot(&anchor_id, &[0x93; 32]);
+        let ep = make_test_entry(
+            anchor_id,
+            slot_p,
+            [0; 32],
+            0,
+            0,
+            0x91,
+            &sk_r,
+            &sk_p,
+            None,
+            Some(&creator_mig_sk),
+        );
+        let ea = make_test_entry(
+            anchor_id, slot_a, slot_p, 0, 1, 0x92, &sk_p, &sk_a, None, None,
+        );
+        let eb = make_test_entry(
+            anchor_id, slot_b, slot_p, 0, 1, 0x93, &sk_p, &sk_b, None, None,
+        );
+
+        let exp_hon = make_conflict_snap_export(
+            &sks[0],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep.clone()],
+            vec![
+                (2, ConflictProvenance::RootConflict, vec![ea.clone()]),
+                (2, ConflictProvenance::RootConflict, vec![eb.clone()]),
+            ],
+        );
+        let exp_byz = make_conflict_snap_export(
+            &sks[1],
+            anchor_id,
+            2,
+            q,
+            prop_hash,
+            vec![ep],
+            vec![
+                (2, ConflictProvenance::DualQcLocked, vec![ea.clone()]),
+                (2, ConflictProvenance::DualQcLocked, vec![eb]),
+            ],
+        );
+        let qc_rev2_a = QuorumCertificate {
+            slot: ea.slot,
+            child_lock: ea.child_lock,
+            receipts: [0, 2]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &ea, 2))
+                .collect(),
+        };
+        let union = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &[exp_hon, exp_byz],
+            &[qc_rev2_a],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            union.slots.get(&slot_a),
+            Some(&ResolvedSlot::Single(Box::new(ea))),
+            "#3c: 1 Byzantine DualQcLocked report in 2-of-3 MUST NOT brick valid QC healing"
+        );
+    }
+
+    #[test]
+    fn b_03_single_byz_cannot_downgrade_fresh_rev2_slot() {
+        for (thresh, count, seed_base) in [(2u8, 3usize, 181u8), (3u8, 4usize, 191u8)] {
+            let seeds: Vec<u8> = (0..count as u8).map(|i| seed_base + i).collect();
+            let (anchor_id, q, creator_mig_sk, rev2, sks) =
+                build_two_rev_test_chain(2, 3, thresh, &seeds);
+            let prop_2_to_3 = make_signed_creator_prop_2_to_3(
+                anchor_id,
+                q,
+                thresh,
+                rev2.servers.clone(),
+                &creator_mig_sk,
+            );
+            let prop_hash = prop_2_to_3.core_digest().unwrap();
+            let sk_r = SigningKey::from_bytes(&[seed_base + 5; 32]);
+            let sk_p = SigningKey::from_bytes(&[seed_base + 6; 32]);
+            let sk_a = SigningKey::from_bytes(&[seed_base + 7; 32]);
+            let sk_b = SigningKey::from_bytes(&[seed_base + 8; 32]);
+            let slot_p = derive_slot(&anchor_id, &[0xa1; 32]);
+            let slot_s = derive_slot(&anchor_id, &[0xa2; 32]);
+            let ep = make_test_entry(
+                anchor_id,
+                slot_p,
+                [0; 32],
+                0,
+                0,
+                0xa1,
+                &sk_r,
+                &sk_p,
+                None,
+                Some(&creator_mig_sk),
+            );
+            let ea = make_test_entry(
+                anchor_id, slot_s, slot_p, 0, 1, 0xa2, &sk_p, &sk_a, None, None,
+            );
+            let eb = make_test_entry(
+                anchor_id, slot_s, slot_p, 0, 1, 0xa3, &sk_p, &sk_b, None, None,
+            );
+
+            // Honest servers hold fresh Rev-2 Online-Green Single(eb).
+            // 1 Byzantine server lies Conflict(ea, eb, origin_rev = 1) + attacker holds retired QC_rev1(ea).
+            let mut exports: Vec<SnapshotExport> = sks[..(usize::from(thresh) - 1)]
+                .iter()
+                .map(|sk| {
+                    make_conflict_snap_export(
+                        sk,
+                        anchor_id,
+                        2,
+                        q,
+                        prop_hash,
+                        vec![ep.clone(), eb.clone()],
+                        vec![],
+                    )
+                })
+                .collect();
+            exports.push(make_conflict_snap_export(
+                &sks[usize::from(thresh) - 1],
+                anchor_id,
+                2,
+                q,
+                prop_hash,
+                vec![ep],
+                vec![(1, ConflictProvenance::RootConflict, vec![ea.clone(), eb])],
+            ));
+            let rogue_qc_rev1_a = QuorumCertificate {
+                slot: ea.slot,
+                child_lock: ea.child_lock,
+                receipts: [0, 1]
+                    .iter()
+                    .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &ea, 1))
+                    .collect(),
+            };
+            let union = resolve_import_union(
+                &anchor_id,
+                &rev2,
+                &prop_2_to_3,
+                &exports,
+                &[rogue_qc_rev1_a],
+                0,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    union.slots.get(&slot_s),
+                    Some(ResolvedSlot::Conflict { origin_rev: 2, .. })
+                ),
+                "#3d ({thresh}/{count}): 1 Byzantine server MUST NEVER downgrade fresh Rev-2 slot to origin_rev=1"
+            );
+        }
+    }
+
+    #[test]
+    fn b_10a_multi_cosigner_draft_verifies_before_nomination_binding() {
+        let creator_mig_sk = SigningKey::from_bytes(&[201; 32]);
+        let g0_mig_sk = SigningKey::from_bytes(&[202; 32]);
+        let g1_mig_sk = SigningKey::from_bytes(&[203; 32]);
+        let (s1, _, _) = make_server(201, NominatedBy::Creator);
+        let (s2, _, _) = make_server(202, NominatedBy::Cosigner(0));
+        let (s3, _, _) = make_server(203, NominatedBy::Cosigner(1));
+        let (s4_new, _, _) = make_server(204, NominatedBy::Cosigner(1));
+        let q = encode_quarter(2035, 4).unwrap();
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1, s2.clone(), s3.clone()],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![
+                    g0_mig_sk.verifying_key().to_bytes(),
+                    g1_mig_sk.verifying_key().to_bytes(),
+                ],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid = rev1.rev1_anchor_id().unwrap();
+
+        let mut draft = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s2, s3, s4_new],
+            retain_until_quarter: q,
+            proposed_at: 1_762_600_000,
+            initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
+            proposer_sig: [0; 64],
+            cosigner_cosigs: vec![],
+        };
+        let digest = draft.core_digest().unwrap();
+        draft.proposer_sig = g0_mig_sk.sign(&digest).to_bytes();
+
+        // Incremental state: draft validates cleanly before G1 has signed, while full verify requires G1.
+        assert!(draft.verify_draft_against_manifest(&aid, &rev1).is_ok());
+        assert_eq!(
+            draft.verify_against_manifest(&aid, &rev1),
+            Err("cannot expand seats for an un-signed nominator")
+        );
+
+        draft.cosigner_cosigs.push(CosignerCosig {
+            cosigner_index: 1,
+            sig: g1_mig_sk.sign(&digest).to_bytes(),
+        });
+        assert!(draft.verify_draft_against_manifest(&aid, &rev1).is_ok());
+        assert!(draft.verify_against_manifest(&aid, &rev1).is_ok());
+    }
+
+    #[test]
+    fn b_10b_removed_zero_seat_cosigner_cannot_veto() {
+        let creator_mig_sk = SigningKey::from_bytes(&[211; 32]);
+        let g0_mig_sk = SigningKey::from_bytes(&[212; 32]);
+        let g1_mig_sk = SigningKey::from_bytes(&[213; 32]);
+        let (s1, sk1, _) = make_server(211, NominatedBy::Creator);
+        let (s2, sk2, _) = make_server(212, NominatedBy::Cosigner(0));
+        let (s3, sk3, _) = make_server(213, NominatedBy::Cosigner(1));
+        let (s4_g1_new, sk4, _) = make_server(214, NominatedBy::Cosigner(1));
+        let q = encode_quarter(2035, 4).unwrap();
+        let rev1 = AnchorManifest {
+            revision: 1,
+            threshold: 2,
+            servers: vec![s1.clone(), s2, s3.clone()],
+            authority: AnchorAuthority {
+                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
+                cosigner_mig_pubs: vec![
+                    g0_mig_sk.verifying_key().to_bytes(),
+                    g1_mig_sk.verifying_key().to_bytes(),
+                ],
+            },
+            migration_chain: vec![],
+            issued_at_ms: 1_760_000_000_000,
+            retain_until_quarter: q,
+        };
+        let aid = rev1.rev1_anchor_id().unwrap();
+
+        // Rev 1 -> 2 removes dead G0 (now 0 seats in Rev 2) with G1 co-signing.
+        let mut p12 = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: vec![s1.clone(), s3.clone()],
+            retain_until_quarter: q,
+            proposed_at: 1_760_100_000,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
+            cosigner_cosigs: vec![],
+        };
+        let d12 = p12.core_digest().unwrap();
+        p12.proposer_sig = creator_mig_sk.sign(&d12).to_bytes();
+        p12.cosigner_cosigs.push(CosignerCosig {
+            cosigner_index: 1,
+            sig: g1_mig_sk.sign(&d12).to_bytes(),
+        });
+        let c12 = build_cert(
+            aid,
+            &rev1,
+            &[&sk1, &sk2, &sk3],
+            &[&sk1, &sk3],
+            p12,
+            compute_import_union_state_hash(&aid, 2, None, &BTreeMap::new()).unwrap(),
+        );
+        let rev2 = AnchorManifest {
+            revision: 2,
+            threshold: 2,
+            servers: vec![s1, s3.clone()],
+            authority: rev1.authority,
+            migration_chain: vec![c12],
+            issued_at_ms: 1_760_100_000_000,
+            retain_until_quarter: q,
+        };
+        rev2.verify_anchor_id(&aid).unwrap();
+
+        // Surviving active G1 proposes 30-day emergency takeover removing Creator and adding s4_g1_new.
+        let mut p23 = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 2,
+            to_rev: 3,
+            new_threshold: 2,
+            new_servers: vec![s3, s4_g1_new],
+            retain_until_quarter: q,
+            proposed_at: 1_762_700_000,
+            initiator: ProposalInitiator::Cosigner { cosigner_index: 1 },
+            proposer_sig: [0; 64],
+            cosigner_cosigs: vec![],
+        };
+        let d23 = p23.core_digest().unwrap();
+        p23.proposer_sig = g1_mig_sk.sign(&d23).to_bytes();
+
+        // Removed 0-seat G0 MUST be rejected on veto; surviving 0-seat Creator CAN still veto.
+        let mut zombie_veto_g0 = MigrationVeto {
+            anchor_id: aid,
+            from_rev: 2,
+            proposal_hash: d23,
+            vetoer_pub: rev2.authority.cosigner_mig_pubs[0],
+            vetoed_at: 1_762_700_100,
+            sig: [0; 64],
+        };
+        zombie_veto_g0.sig = g0_mig_sk.sign(&zombie_veto_g0.digest()).to_bytes();
+        assert_eq!(
+            zombie_veto_g0.verify(&rev2, &p23.initiator),
+            Err("inactive cosigner with zero seats cannot veto")
+        );
+
+        let mut creator_veto = MigrationVeto {
+            anchor_id: aid,
+            from_rev: 2,
+            proposal_hash: d23,
+            vetoer_pub: rev2.authority.creator_mig_pub,
+            vetoed_at: 1_762_700_200,
+            sig: [0; 64],
+        };
+        creator_veto.sig = creator_mig_sk.sign(&creator_veto.digest()).to_bytes();
+        assert!(creator_veto.verify(&rev2, &p23.initiator).is_ok());
+
+        // Sanity: in Rev 3 after takeover (where Creator has 0 seats), G1 remains active cosigner, while
+        // a removed 0-seat cosigner remains blocked even against Creator-initiated proposals.
+        let mut p_c = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 2,
+            to_rev: 3,
+            new_threshold: 2,
+            new_servers: rev2.servers.clone(),
+            retain_until_quarter: q,
+            proposed_at: 1_762_700_300,
+            initiator: ProposalInitiator::Creator,
+            proposer_sig: [0; 64],
+            cosigner_cosigs: vec![],
+        };
+        p_c.proposer_sig = creator_mig_sk.sign(&p_c.core_digest().unwrap()).to_bytes();
+        assert_eq!(
+            zombie_veto_g0.verify(&rev2, &p_c.initiator),
+            Err("inactive cosigner with zero seats cannot veto")
+        );
+        let _ = sk4;
     }
 }

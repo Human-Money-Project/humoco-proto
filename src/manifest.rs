@@ -478,17 +478,19 @@ impl AnchorManifest {
         self.merge_same_revision_locators_verified(candidate)
     }
 
-    fn merge_same_revision_locators_verified(
+    fn merge_newer_locators_from_verified(
         &mut self,
         candidate: &AnchorManifest,
     ) -> Result<bool, &'static str> {
-        if !self.same_identity(candidate) || !self.same_migration_history(candidate)? {
-            return Err("candidate manifest does not match local manifest revision history");
-        }
         let mut changed = false;
         for cur in &mut self.servers {
-            if let Some(cand) = candidate.servers.iter().find(|s| s.lock_pub == cur.lock_pub) {
+            if let Some(cand) = candidate
+                .servers
+                .iter()
+                .find(|s| s.admin_pub == cur.admin_pub && s.lock_pub == cur.lock_pub)
+            {
                 if cand.locator_issued_at > cur.locator_issued_at {
+                    cand.validate(self.authority.cosigner_mig_pubs.len())?;
                     cur.write_url = cand.write_url.clone();
                     cur.read_url = cand.read_url.clone();
                     cur.locator_issued_at = cand.locator_issued_at;
@@ -498,6 +500,16 @@ impl AnchorManifest {
             }
         }
         Ok(changed)
+    }
+
+    fn merge_same_revision_locators_verified(
+        &mut self,
+        candidate: &AnchorManifest,
+    ) -> Result<bool, &'static str> {
+        if !self.same_identity(candidate) || !self.same_migration_history(candidate)? {
+            return Err("candidate manifest does not match local manifest revision history");
+        }
+        self.merge_newer_locators_from_verified(candidate)
     }
 
     /// Returns the most recent Creator activity timestamp in UTC seconds across Genesis and all
@@ -526,7 +538,8 @@ impl AnchorManifest {
     }
 
     /// Verifies and selects the best manifest between two optional verified candidates sharing
-    /// `anchor_id`, merging parallel same-revision signed locators cleanly.
+    /// `anchor_id`, merging newer verified server locators cleanly across both same-revision
+    /// and cross-revision manifests.
     pub fn merge_verified_pair(
         anchor_id: &[u8; 32],
         a: Option<&Self>,
@@ -545,9 +558,13 @@ impl AnchorManifest {
                     return Err("conflicting AnchorManifest migration_chain fork");
                 }
                 if ma.revision > mb.revision {
-                    Ok(Some(ma.clone()))
+                    let mut merged = ma.clone();
+                    merged.merge_newer_locators_from_verified(mb)?;
+                    Ok(Some(merged))
                 } else if mb.revision > ma.revision {
-                    Ok(Some(mb.clone()))
+                    let mut merged = mb.clone();
+                    merged.merge_newer_locators_from_verified(ma)?;
+                    Ok(Some(merged))
                 } else {
                     let mut merged = ma.clone();
                     merged.merge_same_revision_locators_verified(mb)?;
@@ -1415,5 +1432,69 @@ mod tests {
             m1.servers_for_revision(2),
             Err("manifest_revision out of range")
         );
+    }
+
+    #[test]
+    fn b_18_merge_verified_pair_preserves_newer_locator_across_revisions() {
+        let (_aid, mut rev2, _) = build_two_rev2_manifests_fixture();
+        let aid = rev2.effective_anchor_id().unwrap();
+        let mut rev1 = rev2.previous_manifest().unwrap();
+
+        // Surviving server #0 relocated later during Rev 1 with a newer signed locator_issued_at
+        let adm1 = SigningKey::from_bytes(&[231; 32]);
+        let sk1 = SigningKey::from_bytes(&[234; 32]);
+        let new_ts = rev2.servers[0].locator_issued_at + 10_000;
+        let new_write = "https://migrated-s1.example/sync.php".to_string();
+        let new_read = "https://migrated-s1.example".to_string();
+        let msg = crate::crypto::format_lock_delegate_message(
+            &adm1.verifying_key().to_bytes(),
+            &sk1.verifying_key().to_bytes(),
+            &new_write,
+            &new_read,
+            new_ts,
+        );
+        rev1.servers[0].write_url = new_write.clone();
+        rev1.servers[0].read_url = new_read.clone();
+        rev1.servers[0].locator_issued_at = new_ts;
+        rev1.servers[0].locator_sig = adm1.sign(msg.as_bytes()).to_bytes();
+
+        let merged_ab = AnchorManifest::merge_verified_pair(&aid, Some(&rev1), Some(&rev2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged_ab.revision, 2);
+        assert_eq!(
+            merged_ab.servers[0].write_url, new_write,
+            "#18: merge_verified_pair(rev1, rev2) must preserve newer signed locator across revision jump"
+        );
+        assert_eq!(merged_ab.servers[0].locator_issued_at, new_ts);
+
+        let merged_ba = AnchorManifest::merge_verified_pair(&aid, Some(&rev2), Some(&rev1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged_ba.servers[0].write_url, new_write);
+        assert!(merged_ba.validate().is_ok());
+
+        // Symmetric: Rev 2 has newer locator -> Rev 2 wins even when merged with older Rev 1
+        let older_ts = rev1.servers[1].locator_issued_at;
+        let rev2_newer_ts = rev2.servers[1].locator_issued_at + 20_000;
+        let adm2 = SigningKey::from_bytes(&[232; 32]);
+        let sk2 = SigningKey::from_bytes(&[235; 32]);
+        let msg2 = crate::crypto::format_lock_delegate_message(
+            &adm2.verifying_key().to_bytes(),
+            &sk2.verifying_key().to_bytes(),
+            "https://rev2-s2.example/sync.php",
+            "https://rev2-s2.example",
+            rev2_newer_ts,
+        );
+        rev2.servers[1].write_url = "https://rev2-s2.example/sync.php".to_string();
+        rev2.servers[1].read_url = "https://rev2-s2.example".to_string();
+        rev2.servers[1].locator_issued_at = rev2_newer_ts;
+        rev2.servers[1].locator_sig = adm2.sign(msg2.as_bytes()).to_bytes();
+
+        let merged_keep = AnchorManifest::merge_verified_pair(&aid, Some(&rev1), Some(&rev2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged_keep.servers[1].locator_issued_at, rev2_newer_ts);
+        assert_ne!(merged_keep.servers[1].locator_issued_at, older_ts);
     }
 }
