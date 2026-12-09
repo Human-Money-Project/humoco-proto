@@ -303,13 +303,17 @@ pub fn verify_nomination_binding(
     // B3: Active co-signers are strictly those still holding >= 1 seat in `prev_manifest.servers`.
     let active_cosigners = prev_manifest.active_cosigner_indices();
     let has_active_cosigners = !active_cosigners.is_empty();
-    let all_active_cosigners_signed =
-        has_active_cosigners && active_cosigners.iter().all(|g| signed_cosigners.contains(g));
+    let all_active_cosigners_signed = has_active_cosigners
+        && active_cosigners
+            .iter()
+            .all(|g| signed_cosigners.contains(g));
     let unanimous = creator_signed && (!has_active_cosigners || all_active_cosigners_signed);
 
     if has_active_cosigners && !unanimous {
         if new_creator_cnt > prev_creator_cnt {
-            return Err("cannot expand creator-nominated seats without all active cosigners co-signing");
+            return Err(
+                "cannot expand creator-nominated seats without all active cosigners co-signing",
+            );
         }
         let emergency_cosigner_takeover = !creator_signed
             && all_active_cosigners_signed
@@ -436,6 +440,10 @@ impl MigrationVeto {
     /// Verifies that `vetoer_pub` is a legitimate active authority (Creator or a co-signer holding
     /// at least one active seat in `manifest`), distinct from the proposer and any co-signer that
     /// already co-signed `proposal`, and that `sig` validates cleanly over `self.digest()`.
+    ///
+    /// Callers must separately bind `self.anchor_id`, `self.from_rev == manifest.revision`, and
+    /// `self.proposal_hash == proposal.core_digest()` prior to calling `verify` (preserving HTTP
+    /// 409 mismatch reporting before 401 auth checks in servers).
     pub fn verify(
         &self,
         manifest: &AnchorManifest,
@@ -1988,10 +1996,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        evil_prop.proposer_sig = 
-            creator_mig_sk
-                .sign(&evil_prop.core_digest().unwrap())
-                .to_bytes();
+        evil_prop.proposer_sig = creator_mig_sk
+            .sign(&evil_prop.core_digest().unwrap())
+            .to_bytes();
         assert_eq!(
             evil_prop.verify_against_manifest(&anchor_id, &rev1),
             Err("cannot expand creator-nominated seats without all active cosigners co-signing")
@@ -2070,10 +2077,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop_rev3.proposer_sig = 
-            creator_mig_sk
-                .sign(&prop_rev3.core_digest().unwrap())
-                .to_bytes();
+        prop_rev3.proposer_sig = creator_mig_sk
+            .sign(&prop_rev3.core_digest().unwrap())
+            .to_bytes();
         let cert23 = build_cert(
             anchor_id,
             &rev2,
@@ -2098,10 +2104,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        prop_rev4.proposer_sig = 
-            creator_mig_sk
-                .sign(&prop_rev4.core_digest().unwrap())
-                .to_bytes();
+        prop_rev4.proposer_sig = creator_mig_sk
+            .sign(&prop_rev4.core_digest().unwrap())
+            .to_bytes();
         let cert34 = build_cert(
             anchor_id,
             &rev3,
@@ -2479,10 +2484,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        grow_prop.proposer_sig = 
-            creator_mig_sk
-                .sign(&grow_prop.core_digest().unwrap())
-                .to_bytes();
+        grow_prop.proposer_sig = creator_mig_sk
+            .sign(&grow_prop.core_digest().unwrap())
+            .to_bytes();
         assert!(is_pure_committee_growth(&rev1_single, &grow_prop));
         assert!(grow_prop
             .verify_against_manifest(&aid_single, &rev1_single)
@@ -2514,10 +2518,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        replace_prop.proposer_sig = 
-            creator_mig_sk
-                .sign(&replace_prop.core_digest().unwrap())
-                .to_bytes();
+        replace_prop.proposer_sig = creator_mig_sk
+            .sign(&replace_prop.core_digest().unwrap())
+            .to_bytes();
         assert!(!is_pure_committee_growth(&rev1_three, &replace_prop));
         assert!(replace_prop
             .verify_against_manifest(&aid_three, &rev1_three)
@@ -2536,10 +2539,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        shrink_to_two.proposer_sig = 
-            creator_mig_sk
-                .sign(&shrink_to_two.core_digest().unwrap())
-                .to_bytes();
+        shrink_to_two.proposer_sig = creator_mig_sk
+            .sign(&shrink_to_two.core_digest().unwrap())
+            .to_bytes();
         assert!(!is_pure_committee_growth(&rev1_three, &shrink_to_two));
         assert!(shrink_to_two
             .verify_against_manifest(&aid_three, &rev1_three)
@@ -2558,10 +2560,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        collapse_to_one.proposer_sig = 
-            creator_mig_sk
-                .sign(&collapse_to_one.core_digest().unwrap())
-                .to_bytes();
+        collapse_to_one.proposer_sig = creator_mig_sk
+            .sign(&collapse_to_one.core_digest().unwrap())
+            .to_bytes();
         assert!(!is_pure_committee_growth(&rev1_three, &collapse_to_one));
         let err = collapse_to_one
             .verify_against_manifest(&aid_three, &rev1_three)
@@ -3691,10 +3692,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: Vec::new(),
         };
-        hijack_prop.proposer_sig = 
-            g0_mig_sk
-                .sign(&hijack_prop.core_digest().unwrap())
-                .to_bytes();
+        hijack_prop.proposer_sig = g0_mig_sk
+            .sign(&hijack_prop.core_digest().unwrap())
+            .to_bytes();
         let err = verify_nomination_binding(&rev1, &hijack_prop).unwrap_err();
         assert_eq!(err, "cannot replace seat of an un-signed nominator");
     }
@@ -4085,10 +4085,9 @@ mod tests {
         collapse_unanimous.new_threshold = 1;
         collapse_unanimous.new_servers = vec![sg.clone()];
         collapse_unanimous.initiator = ProposalInitiator::Creator;
-        collapse_unanimous.proposer_sig = 
-            creator_mig_sk
-                .sign(&collapse_unanimous.core_digest().unwrap())
-                .to_bytes();
+        collapse_unanimous.proposer_sig = creator_mig_sk
+            .sign(&collapse_unanimous.core_digest().unwrap())
+            .to_bytes();
         collapse_unanimous.cosigner_cosigs = vec![CosignerCosig {
             cosigner_index: 0,
             sig: g0_mig_sk
@@ -4130,7 +4129,9 @@ mod tests {
         );
         assert_eq!(
             raise_q3.verify_against_manifest(&aid_2of3, &rev1_2of3),
-            Err("cannot alter committee threshold without creator and all active cosigners signing")
+            Err(
+                "cannot alter committee threshold without creator and all active cosigners signing"
+            )
         );
         // Positive baseline: unanimous signature (Creator + Cosigner(0)) CAN raise threshold 2/3 -> 3/3
         let sig_unanimous_q3 = mk_2of3_prop(
@@ -4166,7 +4167,9 @@ mod tests {
         );
         assert_eq!(
             creator_raise_q3.verify_against_manifest(&aid_2of3, &rev1_2of3),
-            Err("cannot alter committee threshold without creator and all active cosigners signing")
+            Err(
+                "cannot alter committee threshold without creator and all active cosigners signing"
+            )
         );
 
         // Unilateral Cosigner(0) seat packing (expanding own seats 1 -> 3 to seize 3/5 majority) MUST fail
@@ -4206,10 +4209,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        collapse_3of5.proposer_sig = 
-            creator_mig_sk
-                .sign(&collapse_3of5.core_digest().unwrap())
-                .to_bytes();
+        collapse_3of5.proposer_sig = creator_mig_sk
+            .sign(&collapse_3of5.core_digest().unwrap())
+            .to_bytes();
         collapse_3of5.cosigner_cosigs = vec![CosignerCosig {
             cosigner_index: 0,
             sig: g0_mig_sk
@@ -4233,19 +4235,17 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        drop_without_creator.proposer_sig = 
-            g0_mig_sk
-                .sign(&drop_without_creator.core_digest().unwrap())
-                .to_bytes();
+        drop_without_creator.proposer_sig = g0_mig_sk
+            .sign(&drop_without_creator.core_digest().unwrap())
+            .to_bytes();
         assert_eq!(
             drop_without_creator.verify_against_manifest(&aid_3of5, &rev1_3of5),
             Err("cannot reduce committee threshold without creator and all active cosigners signing")
         );
         drop_without_creator.initiator = ProposalInitiator::Creator;
-        drop_without_creator.proposer_sig = 
-            creator_mig_sk
-                .sign(&drop_without_creator.core_digest().unwrap())
-                .to_bytes();
+        drop_without_creator.proposer_sig = creator_mig_sk
+            .sign(&drop_without_creator.core_digest().unwrap())
+            .to_bytes();
         drop_without_creator.cosigner_cosigs = vec![CosignerCosig {
             cosigner_index: 0,
             sig: g0_mig_sk
@@ -4371,10 +4371,9 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        prop_1_to_2.proposer_sig = 
-            creator_mig_sk
-                .sign(&prop_1_to_2.core_digest().unwrap())
-                .to_bytes();
+        prop_1_to_2.proposer_sig = creator_mig_sk
+            .sign(&prop_1_to_2.core_digest().unwrap())
+            .to_bytes();
         let old_sk_refs: Vec<&SigningKey> = sks[..rev1_server_count].iter().collect();
         let new_sk_refs: Vec<&SigningKey> = sks.iter().collect();
         let cert_1_to_2 = build_cert(
@@ -4802,9 +4801,7 @@ mod tests {
             proposer_sig: [0; 64],
             cosigner_cosigs: vec![],
         };
-        pack_1of1.proposer_sig = g0_mig_sk
-            .sign(&pack_1of1.core_digest().unwrap())
-            .to_bytes();
+        pack_1of1.proposer_sig = g0_mig_sk.sign(&pack_1of1.core_digest().unwrap()).to_bytes();
         assert_eq!(
             pack_1of1.verify_against_manifest(&aid_cosigner, &rev1_1of1_cosigner),
             Err("cannot expand nominated seats without creator and all active cosigners signing")
@@ -4812,7 +4809,8 @@ mod tests {
     }
 
     #[test]
-    fn test_emergency_unanimous_cosigner_takeover_on_2of3_allows_threshold_to_prev_len_and_rejects_packing() {
+    fn test_emergency_unanimous_cosigner_takeover_on_2of3_allows_threshold_to_prev_len_and_rejects_packing(
+    ) {
         let creator_mig_sk = SigningKey::from_bytes(&[240; 32]);
         let g0_mig_sk = SigningKey::from_bytes(&[241; 32]);
         let (c1, _, _) = make_server(51, NominatedBy::Creator);
@@ -6458,5 +6456,65 @@ mod tests {
         };
         veto_by_g1.sig = g1_mig_sk.sign(&veto_by_g1.digest()).to_bytes();
         assert!(veto_by_g1.verify(&rev1, &prop).is_ok());
+
+        // Boundary: Cosigner(0)-initiated proposal co-signed by G1 still blocks G1 self-veto
+        // while allowing Creator to veto even with non-empty `cosigner_cosigs`.
+        let mut cos_prop = MigrationProposal {
+            anchor_id: aid,
+            from_rev: 1,
+            to_rev: 2,
+            new_threshold: 2,
+            new_servers: rev1.servers[..2].to_vec(),
+            retain_until_quarter: q,
+            proposed_at: 1_762_800_300,
+            initiator: ProposalInitiator::Cosigner { cosigner_index: 0 },
+            proposer_sig: [0; 64],
+            cosigner_cosigs: vec![],
+        };
+        let cos_d = cos_prop.core_digest().unwrap();
+        cos_prop.proposer_sig = g0_mig_sk.sign(&cos_d).to_bytes();
+        cos_prop.cosigner_cosigs = vec![CosignerCosig {
+            cosigner_index: 1,
+            sig: g1_mig_sk.sign(&cos_d).to_bytes(),
+        }];
+
+        let mut g0_own_initiator_veto = MigrationVeto {
+            anchor_id: aid,
+            from_rev: 1,
+            proposal_hash: cos_d,
+            vetoer_pub: g0_mig_sk.verifying_key().to_bytes(),
+            vetoed_at: 1_762_800_340,
+            sig: [0; 64],
+        };
+        g0_own_initiator_veto.sig = g0_mig_sk.sign(&g0_own_initiator_veto.digest()).to_bytes();
+        assert_eq!(
+            g0_own_initiator_veto.verify(&rev1, &cos_prop),
+            Err("cosigner cannot veto cosigner's own proposal")
+        );
+
+        let mut g1_self_veto = MigrationVeto {
+            anchor_id: aid,
+            from_rev: 1,
+            proposal_hash: cos_d,
+            vetoer_pub: g1_mig_sk.verifying_key().to_bytes(),
+            vetoed_at: 1_762_800_350,
+            sig: [0; 64],
+        };
+        g1_self_veto.sig = g1_mig_sk.sign(&g1_self_veto.digest()).to_bytes();
+        assert_eq!(
+            g1_self_veto.verify(&rev1, &cos_prop),
+            Err("cosigner cannot veto a proposal it co-signed")
+        );
+
+        let mut creator_veto = MigrationVeto {
+            anchor_id: aid,
+            from_rev: 1,
+            proposal_hash: cos_d,
+            vetoer_pub: creator_mig_sk.verifying_key().to_bytes(),
+            vetoed_at: 1_762_800_360,
+            sig: [0; 64],
+        };
+        creator_veto.sig = creator_mig_sk.sign(&creator_veto.digest()).to_bytes();
+        assert!(creator_veto.verify(&rev1, &cos_prop).is_ok());
     }
 }

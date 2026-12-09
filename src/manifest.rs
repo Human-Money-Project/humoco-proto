@@ -1316,7 +1316,9 @@ mod tests {
         let sk3 = SigningKey::from_bytes(&[236; 32]);
         let anchor = genesis_with_cosigner.rev1_anchor_id().unwrap();
         assert_eq!(
-            genesis_with_cosigner.latest_creator_activity_secs().unwrap(),
+            genesis_with_cosigner
+                .latest_creator_activity_secs()
+                .unwrap(),
             1_760_000_000
         );
         let cosig_cert = sign_rev2_migration_cert(
