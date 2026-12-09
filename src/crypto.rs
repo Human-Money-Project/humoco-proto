@@ -162,15 +162,19 @@ pub fn derive_slot_file_id(slot: &[u8; 32], lock_pub: &[u8; 32]) -> [u8; 32] {
 
 /// Derives the 32-byte XChaCha20-Poly1305 AEAD key for a per-hop encrypted payload (`SPEC.md` §6.4).
 ///
-/// `SHA-256(b"HUMOCO_HOP_AEAD_KEY_V1" || anchor_id || ds_tag || sender_pubkey)`
+/// Mixes in the private L1 `voucher_secret` (`init.prev_hash`, never transmitted to L2 servers)
+/// so sync servers and passive bucket observers cannot derive AEAD keys from public lock metadata:
+/// `SHA-256(b"HUMOCO_HOP_AEAD_KEY_V1" || anchor_id || voucher_secret || ds_tag || sender_pubkey)`
 pub fn derive_hop_aead_key(
     anchor_id: &[u8; 32],
+    voucher_secret: &[u8; 32],
     ds_tag: &[u8; 32],
     sender_pubkey: &[u8; 32],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(HOP_AEAD_KEY_DOMAIN);
     hasher.update(anchor_id);
+    hasher.update(voucher_secret);
     hasher.update(ds_tag);
     hasher.update(sender_pubkey);
     hasher.finalize().into()
@@ -537,7 +541,10 @@ mod tests {
         let seed_a = derive_anchor_mig_seed(b"master-secret", b"nonce-1").unwrap();
         let seed_b = derive_anchor_mig_seed(b"master-secret", b"nonce-2").unwrap();
         assert_ne!(seed_a, seed_b);
-        assert!(derive_anchor_mig_seed(b"", b"nonce-1").is_err());
+        assert_eq!(
+            derive_anchor_mig_seed(b"", b"nonce-1"),
+            Err("master_seed and anchor_nonce must not be empty")
+        );
 
         let anchor = [0x11; 32];
         let ds_tag = [0x22; 32];
@@ -624,17 +631,21 @@ mod tests {
     #[test]
     fn test_hop_aead_nonce_and_aad_layout() {
         let anchor = [1u8; 32];
+        let voucher_secret = [7u8; 32];
         let ds_tag = [2u8; 32];
         let sender = [3u8; 32];
         let child = [4u8; 32];
         let l2_sig = [5u8; 64];
         let slot = derive_slot(&anchor, &ds_tag);
 
-        let k1 = derive_hop_aead_key(&anchor, &ds_tag, &sender);
+        let k1 = derive_hop_aead_key(&anchor, &voucher_secret, &ds_tag, &sender);
         let n1 = derive_hop_aead_nonce(&anchor, &ds_tag, &child, &l2_sig);
         let aad = derive_hop_aead_aad(&slot, &child, &sender);
 
-        assert_eq!(k1, derive_hop_aead_key(&anchor, &ds_tag, &sender));
+        assert_eq!(
+            k1,
+            derive_hop_aead_key(&anchor, &voucher_secret, &ds_tag, &sender)
+        );
         assert_eq!(n1, derive_hop_aead_nonce(&anchor, &ds_tag, &child, &l2_sig));
         assert_ne!(
             n1,
@@ -643,5 +654,55 @@ mod tests {
         assert_eq!(&aad[..32], &slot);
         assert_eq!(&aad[32..64], &child);
         assert_eq!(&aad[64..96], &sender);
+    }
+
+    #[test]
+    fn test_hop_aead_key_zk_oracle_requires_l1_voucher_secret() {
+        // Server-View ZK Oracle: an honest or adversarial L2 server observing the full
+        // wire LockEntry knows anchor_id, ds_tag, and sender_pubkey, but NEVER sees L1 voucher_secret.
+        let anchor = [0x11u8; 32];
+        let ds_tag = [0x22u8; 32];
+        let sender = [0x33u8; 32];
+        let secret_a = [0x44u8; 32];
+        let mut secret_b = secret_a;
+        secret_b[0] ^= 0x01;
+
+        let key_a = derive_hop_aead_key(&anchor, &secret_a, &ds_tag, &sender);
+        let key_b = derive_hop_aead_key(&anchor, &secret_b, &ds_tag, &sender);
+        assert_ne!(
+            key_a, key_b,
+            "Changing private L1 voucher_secret must rotate AEAD key even for identical server view"
+        );
+
+        // Domain and every input field must independently commit to the derived key.
+        let mut anchor_flip = anchor;
+        anchor_flip[31] ^= 0x80;
+        let mut tag_flip = ds_tag;
+        tag_flip[15] ^= 0x01;
+        let mut sender_flip = sender;
+        sender_flip[0] ^= 0x01;
+
+        assert_ne!(
+            key_a,
+            derive_hop_aead_key(&anchor_flip, &secret_a, &ds_tag, &sender)
+        );
+        assert_ne!(
+            key_a,
+            derive_hop_aead_key(&anchor, &secret_a, &tag_flip, &sender)
+        );
+        assert_ne!(
+            key_a,
+            derive_hop_aead_key(&anchor, &secret_a, &ds_tag, &sender_flip)
+        );
+
+        // Exact SHA-256 layout cross-check matching SPEC §6.4 domain order.
+        let mut manual = Sha256::new();
+        manual.update(b"HUMOCO_HOP_AEAD_KEY_V1");
+        manual.update(anchor);
+        manual.update(secret_a);
+        manual.update(ds_tag);
+        manual.update(sender);
+        let expected: [u8; 32] = manual.finalize().into();
+        assert_eq!(key_a, expected);
     }
 }
