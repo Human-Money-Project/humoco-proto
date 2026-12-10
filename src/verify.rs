@@ -230,6 +230,9 @@ impl EquivocationProof {
         if self.receipt_a.lock_pub != self.receipt_b.lock_pub {
             return Err("equivocation receipts must share the same lock_pub");
         }
+        if self.receipt_a.bucket != self.receipt_b.bucket {
+            return Err("equivocation receipts must share the same bucket");
+        }
         if self.receipt_a.slot != self.receipt_b.slot {
             return Err("equivocation receipts must reference the same slot");
         }
@@ -386,7 +389,7 @@ fn evaluate_checkout_inner(
     // with the same `(child_lock, entry_hash)` as an earlier FirstWrite, or multiple
     // ConflictSeen receipts across locked branches, are legitimate honest server responses and
     // must NEVER cause exclusion.
-    type ServerRevKey = (LockPubKey, u64);
+    type ServerRevKey = (LockPubKey, [u8; 32], u64);
     let mut excluded_pubs: HashSet<LockPubKey> = HashSet::new();
     let mut seen_first_write_by_server: std::collections::HashMap<
         ServerRevKey,
@@ -400,9 +403,10 @@ fn evaluate_checkout_inner(
         }
         if receipt.kind == LockReceiptKind::FirstWrite {
             let claim = (receipt.child_lock, receipt.entry_hash);
-            if let Some(prev) = seen_first_write_by_server
-                .insert((receipt.lock_pub, receipt.manifest_revision), claim)
-            {
+            if let Some(prev) = seen_first_write_by_server.insert(
+                (receipt.lock_pub, receipt.bucket, receipt.manifest_revision),
+                claim,
+            ) {
                 if prev != claim {
                     excluded_pubs.insert(receipt.lock_pub);
                 }
@@ -2276,5 +2280,139 @@ mod tests {
             ),
             CheckoutVerdict::Red
         );
+    }
+
+    #[test]
+    fn test_equivocation_proof_rejects_cross_bucket_first_writes() {
+        let sk = SigningKey::from_bytes(&[71u8; 32]);
+        let anchor_a = [0x11u8; 32];
+        let anchor_b = [0x22u8; 32];
+        let slot = [0x33u8; 32];
+        let q = encode_quarter(2031, 4).unwrap();
+
+        let ra = make_signed_receipt(
+            &sk,
+            LockReceiptKind::FirstWrite,
+            &anchor_a,
+            slot,
+            [0x44u8; 32],
+            [0x55u8; 32],
+            1,
+            q,
+        );
+        let rb_other_bucket = make_signed_receipt(
+            &sk,
+            LockReceiptKind::FirstWrite,
+            &anchor_b,
+            slot,
+            [0x66u8; 32],
+            [0x77u8; 32],
+            1,
+            q,
+        );
+        let rb_same_bucket = make_signed_receipt(
+            &sk,
+            LockReceiptKind::FirstWrite,
+            &anchor_a,
+            slot,
+            [0x66u8; 32],
+            [0x77u8; 32],
+            1,
+            q,
+        );
+
+        let err = EquivocationProof {
+            receipt_a: ra.clone(),
+            receipt_b: rb_other_bucket,
+        }
+        .verify()
+        .unwrap_err();
+        assert_eq!(err, "equivocation receipts must share the same bucket");
+
+        // Positive baseline: distinct claims in the SAME bucket remain a valid equivocation proof.
+        let ok_pub = EquivocationProof {
+            receipt_a: ra,
+            receipt_b: rb_same_bucket,
+        }
+        .verify()
+        .expect("same-bucket conflicting FirstWrite receipts must prove equivocation");
+        assert_eq!(ok_pub, sk.verifying_key().to_bytes());
+    }
+
+    #[test]
+    fn test_evaluate_checkout_cross_bucket_first_writes_do_not_exclude_server() {
+        let keys: [SigningKey; 3] = [
+            SigningKey::from_bytes(&[81u8; 32]),
+            SigningKey::from_bytes(&[82u8; 32]),
+            SigningKey::from_bytes(&[83u8; 32]),
+        ];
+        let pubs: Vec<LockPubKey> = keys.iter().map(|k| k.verifying_key().to_bytes()).collect();
+        let committee = LockCommittee {
+            members: pubs.clone(),
+            threshold: 2,
+        };
+        let anchor_a = [0xA1u8; 32];
+        let anchor_b = [0xB2u8; 32];
+        let slot = [0xC3u8; 32];
+        let child_a = [0xD4u8; 32];
+        let eh_a = [0xE5u8; 32];
+        let q = encode_quarter(2031, 4).unwrap();
+
+        let fw0_a = make_signed_receipt(
+            &keys[0],
+            LockReceiptKind::FirstWrite,
+            &anchor_a,
+            slot,
+            child_a,
+            eh_a,
+            1,
+            q,
+        );
+        let fw0_b = make_signed_receipt(
+            &keys[0],
+            LockReceiptKind::FirstWrite,
+            &anchor_b,
+            slot,
+            [0x01u8; 32],
+            [0x02u8; 32],
+            1,
+            q,
+        );
+        let fw1_a = make_signed_receipt(
+            &keys[1],
+            LockReceiptKind::FirstWrite,
+            &anchor_a,
+            slot,
+            child_a,
+            eh_a,
+            1,
+            q,
+        );
+
+        let verdict_policy = evaluate_checkout_with_policy(
+            &committee,
+            &anchor_a,
+            &slot,
+            &child_a,
+            &eh_a,
+            1_800_000_000_000,
+            q,
+            1,
+            &[fw0_a.clone(), fw0_b.clone(), fw1_a.clone()],
+            &pubs[..2],
+        );
+        assert_eq!(verdict_policy, CheckoutVerdict::Green);
+
+        // Without policy (`policy == None`), cross-bucket receipt MUST NOT falsely move `keys[0]`
+        // into Step-2 `excluded_pubs` (which previously hid trusted conflict -> Yellow instead of Red).
+        let verdict_no_policy = evaluate_checkout(
+            &committee,
+            &slot,
+            &child_a,
+            &eh_a,
+            &[fw0_a, fw0_b, fw1_a],
+            &pubs[..2],
+        );
+        assert_eq!(verdict_no_policy, CheckoutVerdict::Red);
     }
 }
