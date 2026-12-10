@@ -414,28 +414,23 @@ impl AnchorManifest {
                 .all(|(a, b)| a.same_identity(b))
     }
 
+    fn genesis_anchor_id(&self) -> Result<[u8; 32], &'static str> {
+        if self.revision == 1 {
+            self.rev1_anchor_id()
+        } else {
+            self.migration_chain
+                .first()
+                .and_then(|c| c.genesis_manifest.as_deref())
+                .ok_or("multi-revision manifest missing genesis_manifest")?
+                .rev1_anchor_id()
+        }
+    }
+
     fn shares_chain_prefix_structural(&self, other: &Self) -> Result<bool, &'static str> {
-        let min_len = self.migration_chain.len().min(other.migration_chain.len());
-        if min_len > 0 {
-            let g_self = self
-                .migration_chain
-                .first()
-                .and_then(|c| c.genesis_manifest.as_deref())
-                .ok_or("multi-revision manifest missing genesis_manifest")?;
-            let g_other = other
-                .migration_chain
-                .first()
-                .and_then(|c| c.genesis_manifest.as_deref())
-                .ok_or("candidate multi-revision manifest missing genesis_manifest")?;
-            if g_self.rev1_anchor_id()? != g_other.rev1_anchor_id()? {
-                return Ok(false);
-            }
-        } else if self.revision == 1
-            && other.revision == 1
-            && self.rev1_anchor_id()? != other.rev1_anchor_id()?
-        {
+        if self.genesis_anchor_id()? != other.genesis_anchor_id()? {
             return Ok(false);
         }
+        let min_len = self.migration_chain.len().min(other.migration_chain.len());
         for (a, b) in self.migration_chain[..min_len]
             .iter()
             .zip(&other.migration_chain[..min_len])
@@ -1420,6 +1415,18 @@ mod tests {
 
         assert_eq!(m1.shares_chain_prefix(&m1), Ok(true));
         assert_eq!(m1.shares_chain_prefix(&m2), Ok(false));
+    }
+
+    #[test]
+    fn test_shares_chain_prefix_distinguishes_rev1_and_unrelated_rev2() {
+        let (_aid_a, rev2_a, _) = build_two_rev2_manifests_fixture();
+        let rev1_a = rev2_a.previous_manifest().unwrap();
+        let rev1_b = sample_manifest();
+
+        assert_eq!(rev1_b.shares_chain_prefix(&rev2_a), Ok(false));
+        assert_eq!(rev2_a.shares_chain_prefix(&rev1_b), Ok(false));
+        assert_eq!(rev1_a.shares_chain_prefix(&rev2_a), Ok(true));
+        assert_eq!(rev2_a.shares_chain_prefix(&rev1_a), Ok(true));
     }
 
     #[test]
