@@ -959,15 +959,15 @@ pub fn resolve_import_union(
         return Err("cosigner-anchored import with root entries requires bound_root_slot");
     }
 
-    // Determine per-slot authoritative origin_rev via order statistic tolerating up to f_both
-    // Byzantine/high lies while blocking downgrade lies on fresh active-revision conflicts.
-    let f_both = active_committee
-        .byzantine_tolerance()
-        .min(active_committee.crash_tolerance());
-    let order_idx = usize::from(active_committee.threshold)
-        .saturating_sub(1)
-        .min(export_conflict_origins.len().saturating_sub(1 + f_both));
-    let dual_qc_min_votes = order_idx + 1;
+    // Determine per-slot authoritative origin_rev and DualQcLocked threshold via order statistic
+    // k = (E - f_byz).max(f_byz + 1).min(Q), where f_byz = 2*Q - N - 1.
+    let f_byz = active_committee.byzantine_tolerance();
+    let dual_qc_min_votes = export_conflict_origins
+        .len()
+        .saturating_sub(f_byz)
+        .max(f_byz + 1)
+        .min(usize::from(active_committee.threshold));
+    let order_idx = dual_qc_min_votes - 1;
     let inherited_dual_qc_slots: HashSet<[u8; 32]> = export_dual_qc_votes
         .into_iter()
         .filter_map(|(slot, votes)| (votes >= dual_qc_min_votes).then_some(slot))
@@ -1011,11 +1011,11 @@ pub fn resolve_import_union(
         })
     };
 
-    let entry_max_valid_qc_rev_from =
-        |slot: [u8; 32], entry: &LockEntry, eh: [u8; 32], origin_rev: u64| -> Option<u64> {
+    let entry_has_valid_qc_from =
+        |slot: [u8; 32], entry: &LockEntry, eh: [u8; 32], origin_rev: u64| -> bool {
             (origin_rev..=active_manifest.revision)
                 .rev()
-                .find(|&r| entry_has_qc_at_rev(slot, entry, eh, r))
+                .any(|r| entry_has_qc_at_rev(slot, entry, eh, r))
         };
 
     let mut post_qc_entries: Vec<(u32, [u8; 32], [u8; 32], LockEntry)> = Vec::new();
@@ -1042,39 +1042,28 @@ pub fn resolve_import_union(
             .get(&slot)
             .copied()
             .unwrap_or(active_manifest.revision);
-        let mut resolved_winner: Option<(LockEntry, [u8; 32])> = None;
-        let mut ambiguous_same_rev = false;
-        for r in (origin_rev..=active_manifest.revision).rev() {
-            let matches: Vec<(LockEntry, [u8; 32])> = entries_with_hash
-                .iter()
-                .filter(|(entry, eh)| entry_has_qc_at_rev(slot, entry, *eh, r))
-                .cloned()
-                .collect();
-            if matches.len() == 1 {
-                resolved_winner = Some(matches[0].clone());
-                break;
-            }
-            if matches.len() >= 2 {
-                ambiguous_same_rev = true;
-                dual_qc_slots.insert(slot);
-                break;
-            }
-        }
-
-        if let Some((winner, eh)) = resolved_winner.filter(|_| !ambiguous_same_rev) {
+        let qc_matches: Vec<(LockEntry, [u8; 32])> = entries_with_hash
+            .iter()
+            .filter(|(entry, eh)| entry_has_valid_qc_from(slot, entry, *eh, origin_rev))
+            .cloned()
+            .collect();
+        if qc_matches.len() == 1 {
+            let (winner, eh) = qc_matches.into_iter().next().unwrap();
             post_qc_entries.push((winner.depth, slot, eh, winner));
         } else {
+            if qc_matches.len() >= 2 {
+                dual_qc_slots.insert(slot);
+            }
             for (e, eh) in entries_with_hash {
                 post_qc_entries.push((e.depth, slot, eh, e));
             }
         }
     }
 
-    // Stage 2b (#7a): When competing child slots claim the same (parent_entry_hash, output_branch),
-    // an unambiguous highest-revision QC-backed winner prunes rival slots (and Stage 3 prunes
-    // their orphaned descendants). Dual-QC across distinct slots stays unresolved/quarantined.
+    // Stage 2b (#7a/#10a): When competing child slots claim the same (parent_entry_hash, output_branch),
+    // a unique QC-backed winner across [branch_origin, active_rev] prunes rival slots (and Stage 3 prunes
+    // their orphaned descendants). Any 2+ distinct QC-backed slots (same or cross-revision) lock DualQcLocked.
     type BranchKey = ([u8; 32], u8);
-    type QcBranchCandidate = (u64, BTreeSet<[u8; 32]>);
     post_qc_entries.sort_by_key(|(d, s, eh, _)| (*d, *s, *eh));
     let mut branch_origin_revs: BTreeMap<BranchKey, u64> = BTreeMap::new();
     for (_d, slot, eh, entry) in &post_qc_entries {
@@ -1093,14 +1082,14 @@ pub fn resolve_import_union(
             }
         }
     }
-    let mut branch_has_inherited_dual_qc: HashSet<BranchKey> = HashSet::new();
-    let mut qc_branch_candidates: BTreeMap<BranchKey, QcBranchCandidate> = BTreeMap::new();
+    let mut branch_has_dual_qc_slot: HashSet<BranchKey> = HashSet::new();
+    let mut qc_branch_candidates: BTreeMap<BranchKey, BTreeSet<[u8; 32]>> = BTreeMap::new();
     for (_d, slot, eh, entry) in &post_qc_entries {
         if entry.depth > 0 {
             if let Some(parents) = matched_parents.get(eh) {
-                if inherited_dual_qc_slots.contains(slot) {
+                if inherited_dual_qc_slots.contains(slot) || dual_qc_slots.contains(slot) {
                     for &p_eh in parents {
-                        branch_has_inherited_dual_qc.insert((p_eh, entry.output_branch));
+                        branch_has_dual_qc_slot.insert((p_eh, entry.output_branch));
                     }
                 }
                 for &p_eh in parents {
@@ -1108,36 +1097,26 @@ pub fn resolve_import_union(
                         .get(&(p_eh, entry.output_branch))
                         .copied()
                         .unwrap_or(active_manifest.revision);
-                    if let Some(qc_rev) =
-                        entry_max_valid_qc_rev_from(*slot, entry, *eh, branch_origin)
-                    {
+                    if entry_has_valid_qc_from(*slot, entry, *eh, branch_origin) {
                         qc_branch_candidates
                             .entry((p_eh, entry.output_branch))
-                            .and_modify(|(best_rev, slots)| {
-                                if qc_rev > *best_rev {
-                                    *best_rev = qc_rev;
-                                    slots.clear();
-                                    slots.insert(*slot);
-                                } else if qc_rev == *best_rev {
-                                    slots.insert(*slot);
-                                }
-                            })
-                            .or_insert_with(|| (qc_rev, BTreeSet::from([*slot])));
+                            .or_default()
+                            .insert(*slot);
                     }
                 }
             }
         }
     }
-    let mut dual_qc_branches: HashSet<BranchKey> = branch_has_inherited_dual_qc.clone();
-    for (k, (_, slots)) in &qc_branch_candidates {
+    let mut dual_qc_branches: HashSet<BranchKey> = branch_has_dual_qc_slot.clone();
+    for (k, slots) in &qc_branch_candidates {
         if slots.len() >= 2 {
             dual_qc_branches.insert(*k);
         }
     }
     let qc_claimed_branch_slot: BTreeMap<([u8; 32], u8), [u8; 32]> = qc_branch_candidates
         .into_iter()
-        .filter_map(|(k, (_, slots))| {
-            (slots.len() == 1 && !branch_has_inherited_dual_qc.contains(&k))
+        .filter_map(|(k, slots)| {
+            (slots.len() == 1 && !branch_has_dual_qc_slot.contains(&k))
                 .then(|| slots.into_iter().next().map(|win| (k, win)))
                 .flatten()
         })
@@ -6516,5 +6495,334 @@ mod tests {
         };
         creator_veto.sig = creator_mig_sk.sign(&creator_veto.digest()).to_bytes();
         assert!(creator_veto.verify(&rev1, &cos_prop).is_ok());
+    }
+
+    #[test]
+    fn w8_10a_cross_revision_dual_qc_locks_same_slot_into_dual_qc_locked() {
+        let (anchor_id, q, creator_mig_sk, rev2, sks) =
+            build_two_rev_test_chain(2, 3, 2, &[161, 162, 163]);
+        let prop_2_to_3 =
+            make_signed_creator_prop_2_to_3(anchor_id, q, 2, rev2.servers.clone(), &creator_mig_sk);
+        let prop_hash = prop_2_to_3.core_digest().unwrap();
+        let sk_r = SigningKey::from_bytes(&[164; 32]);
+        let sk_a = SigningKey::from_bytes(&[165; 32]);
+        let sk_b = SigningKey::from_bytes(&[166; 32]);
+        let slot = derive_slot(&anchor_id, &[0x81; 32]);
+        let ea = make_test_entry(
+            anchor_id,
+            slot,
+            [0; 32],
+            0,
+            0,
+            0x81,
+            &sk_r,
+            &sk_a,
+            None,
+            Some(&creator_mig_sk),
+        );
+        let eb = make_test_entry(
+            anchor_id,
+            slot,
+            [0; 32],
+            0,
+            0,
+            0x82,
+            &sk_r,
+            &sk_b,
+            None,
+            Some(&creator_mig_sk),
+        );
+        let snaps: Vec<SnapshotExport> = (0..3)
+            .map(|i| {
+                make_conflict_snap_export(
+                    &sks[i],
+                    anchor_id,
+                    2,
+                    q,
+                    prop_hash,
+                    vec![],
+                    vec![(
+                        1,
+                        ConflictProvenance::RootConflict,
+                        vec![ea.clone(), eb.clone()],
+                    )],
+                )
+            })
+            .collect();
+        let qc_a_rev1 = QuorumCertificate {
+            slot,
+            child_lock: ea.child_lock,
+            receipts: [0, 1]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &ea, 1))
+                .collect(),
+        };
+        let qc_a_rev2 = QuorumCertificate {
+            slot,
+            child_lock: ea.child_lock,
+            receipts: [0, 1]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &ea, 2))
+                .collect(),
+        };
+        let qc_b_rev2 = QuorumCertificate {
+            slot,
+            child_lock: eb.child_lock,
+            receipts: [0, 1]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &eb, 2))
+                .collect(),
+        };
+
+        // Positive baseline: same entry A holding QCs across both Rev 1 and Rev 2 still heals cleanly.
+        let healed = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &snaps,
+            &[qc_a_rev1.clone(), qc_a_rev2],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            healed.slots.get(&slot),
+            Some(&ResolvedSlot::Single(Box::new(ea.clone())))
+        );
+
+        // Cross-revision Dual-QC: QC_rev1(A) + QC_rev2(B) must lock DualQcLocked (never wash away A).
+        let locked = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &snaps,
+            &[qc_a_rev1, qc_b_rev2],
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            locked.slots.get(&slot),
+            Some(ResolvedSlot::Conflict {
+                provenance: ConflictProvenance::DualQcLocked,
+                entries,
+                ..
+            }) if entries.len() == 2
+        ));
+    }
+
+    #[test]
+    fn w8_10a_cross_revision_dual_qc_locks_distinct_branch_slots() {
+        let (anchor_id, q, creator_mig_sk, rev2, sks) =
+            build_two_rev_test_chain(2, 3, 2, &[171, 172, 173]);
+        let prop_2_to_3 =
+            make_signed_creator_prop_2_to_3(anchor_id, q, 2, rev2.servers.clone(), &creator_mig_sk);
+        let prop_hash = prop_2_to_3.core_digest().unwrap();
+        let sk_r = SigningKey::from_bytes(&[174; 32]);
+        let sk_p = SigningKey::from_bytes(&[175; 32]);
+        let sk_a = SigningKey::from_bytes(&[176; 32]);
+        let sk_b = SigningKey::from_bytes(&[177; 32]);
+        let slot_p = derive_slot(&anchor_id, &[0x91; 32]);
+        let slot_a = derive_slot(&anchor_id, &[0x92; 32]);
+        let slot_b = derive_slot(&anchor_id, &[0x93; 32]);
+        let ep = make_test_entry(
+            anchor_id,
+            slot_p,
+            [0; 32],
+            0,
+            0,
+            0x91,
+            &sk_r,
+            &sk_p,
+            None,
+            Some(&creator_mig_sk),
+        );
+        let ea = make_test_entry(
+            anchor_id, slot_a, slot_p, 0, 1, 0x92, &sk_p, &sk_a, None, None,
+        );
+        let eb = make_test_entry(
+            anchor_id, slot_b, slot_p, 0, 1, 0x93, &sk_p, &sk_b, None, None,
+        );
+        let snaps: Vec<SnapshotExport> = (0..3)
+            .map(|i| {
+                make_conflict_snap_export(
+                    &sks[i],
+                    anchor_id,
+                    2,
+                    q,
+                    prop_hash,
+                    vec![ep.clone()],
+                    vec![
+                        (1, ConflictProvenance::RootConflict, vec![ea.clone()]),
+                        (1, ConflictProvenance::RootConflict, vec![eb.clone()]),
+                    ],
+                )
+            })
+            .collect();
+        let qc_a_rev1 = QuorumCertificate {
+            slot: slot_a,
+            child_lock: ea.child_lock,
+            receipts: [0, 1]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &ea, 1))
+                .collect(),
+        };
+        let qc_b_rev2 = QuorumCertificate {
+            slot: slot_b,
+            child_lock: eb.child_lock,
+            receipts: [0, 1]
+                .iter()
+                .map(|&i| sign_test_receipt(&sks[i], anchor_id, q, &eb, 2))
+                .collect(),
+        };
+
+        let locked = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &snaps,
+            &[qc_a_rev1, qc_b_rev2],
+            0,
+        )
+        .unwrap();
+        for s in [slot_a, slot_b] {
+            assert!(matches!(
+                locked.slots.get(&s),
+                Some(ResolvedSlot::Conflict {
+                    provenance: ConflictProvenance::DualQcLocked,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn w8_10b_4of5_full_committee_preserves_origin_and_dual_qc_with_2_byz() {
+        let (anchor_id, q, creator_mig_sk, rev2, sks) =
+            build_two_rev_test_chain(4, 5, 4, &[181, 182, 183, 184, 185]);
+        let prop_2_to_3 =
+            make_signed_creator_prop_2_to_3(anchor_id, q, 4, rev2.servers.clone(), &creator_mig_sk);
+        let prop_hash = prop_2_to_3.core_digest().unwrap();
+        let sk_r = SigningKey::from_bytes(&[186; 32]);
+        let sk_a = SigningKey::from_bytes(&[187; 32]);
+        let sk_b = SigningKey::from_bytes(&[188; 32]);
+        let mk_pair = |seed: u8, tag_a: u8, tag_b: u8| {
+            let slot = derive_slot(&anchor_id, &[seed; 32]);
+            let a = make_test_entry(
+                anchor_id,
+                slot,
+                [0; 32],
+                0,
+                0,
+                tag_a,
+                &sk_r,
+                &sk_a,
+                None,
+                Some(&creator_mig_sk),
+            );
+            let b = make_test_entry(
+                anchor_id,
+                slot,
+                [0; 32],
+                0,
+                0,
+                tag_b,
+                &sk_r,
+                &sk_b,
+                None,
+                Some(&creator_mig_sk),
+            );
+            (slot, a, b)
+        };
+        let (slot_carried, ca, cb) = mk_pair(0xa1, 0xa1, 0xa2);
+        let (slot_dual, da, db) = mk_pair(0xa2, 0xa3, 0xa4);
+        let (slot_clean, cla, clb) = mk_pair(0xa3, 0xa5, 0xa6);
+
+        // 3 honest + 2 Byzantine liars in 4-of-5 (E=5, f_byz=2 -> k=3):
+        // - slot_carried: 3 honest origin=1 vs 2 Byz origin=2 -> stays origin=1 (Rev-1 QC heals)
+        // - slot_dual: 3 honest DualQcLocked vs 2 Byz RootConflict -> stays DualQcLocked
+        // - slot_clean: 3 honest RootConflict(2) vs 2 Byz DualQcLocked -> 2 < 3 cannot brick Rev-2 QC
+        let honest_conflicts = vec![
+            (
+                1,
+                ConflictProvenance::RootConflict,
+                vec![ca.clone(), cb.clone()],
+            ),
+            (
+                2,
+                ConflictProvenance::DualQcLocked,
+                vec![da.clone(), db.clone()],
+            ),
+            (
+                2,
+                ConflictProvenance::RootConflict,
+                vec![cla.clone(), clb.clone()],
+            ),
+        ];
+        let byz_conflicts = vec![
+            (2, ConflictProvenance::RootConflict, vec![ca.clone(), cb]),
+            (2, ConflictProvenance::RootConflict, vec![da.clone(), db]),
+            (2, ConflictProvenance::DualQcLocked, vec![cla.clone(), clb]),
+        ];
+        let snaps: Vec<SnapshotExport> = sks[..3]
+            .iter()
+            .map(|sk| {
+                make_conflict_snap_export(
+                    sk,
+                    anchor_id,
+                    2,
+                    q,
+                    prop_hash,
+                    vec![],
+                    honest_conflicts.clone(),
+                )
+            })
+            .chain(sks[3..5].iter().map(|sk| {
+                make_conflict_snap_export(
+                    sk,
+                    anchor_id,
+                    2,
+                    q,
+                    prop_hash,
+                    vec![],
+                    byz_conflicts.clone(),
+                )
+            }))
+            .collect();
+        let mk_qc = |slot: [u8; 32], e: &LockEntry, rev: u64| QuorumCertificate {
+            slot,
+            child_lock: e.child_lock,
+            receipts: sks[..4]
+                .iter()
+                .map(|sk| sign_test_receipt(sk, anchor_id, q, e, rev))
+                .collect(),
+        };
+        let resolved = resolve_import_union(
+            &anchor_id,
+            &rev2,
+            &prop_2_to_3,
+            &snaps,
+            &[
+                mk_qc(slot_carried, &ca, 1),
+                mk_qc(slot_dual, &da, 2),
+                mk_qc(slot_clean, &cla, 2),
+            ],
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolved.slots.get(&slot_carried),
+            Some(&ResolvedSlot::Single(Box::new(ca)))
+        );
+        assert!(matches!(
+            resolved.slots.get(&slot_dual),
+            Some(ResolvedSlot::Conflict {
+                provenance: ConflictProvenance::DualQcLocked,
+                ..
+            })
+        ));
+        assert_eq!(
+            resolved.slots.get(&slot_clean),
+            Some(&ResolvedSlot::Single(Box::new(cla)))
+        );
     }
 }

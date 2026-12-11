@@ -514,6 +514,17 @@ impl AnchorManifest {
                     changed = true;
                 }
             }
+            for cc in &cand_cert.proposal.cosigner_cosigs {
+                if !cur_cert
+                    .proposal
+                    .cosigner_cosigs
+                    .iter()
+                    .any(|existing| existing.cosigner_index == cc.cosigner_index)
+                {
+                    cur_cert.proposal.cosigner_cosigs.push(cc.clone());
+                    changed = true;
+                }
+            }
         }
         changed
     }
@@ -1634,6 +1645,94 @@ mod tests {
         assert_eq!(
             AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&bob_rev2)),
             Err("invalid commit_sig signature")
+        );
+    }
+
+    #[test]
+    fn w8_09_merge_verified_pair_unions_cosigner_cosigs_idempotently() {
+        use crate::rotation::{CosignerCosig, ProposalInitiator};
+        let (_aid, base_rev2, _) = build_two_rev2_manifests_fixture();
+        let mut genesis = base_rev2.migration_chain[0]
+            .genesis_manifest
+            .as_deref()
+            .unwrap()
+            .clone();
+        let creator_mig_sk = SigningKey::from_bytes(&[230; 32]);
+        let cos0_sk = SigningKey::from_bytes(&[238; 32]);
+        let cos1_sk = SigningKey::from_bytes(&[239; 32]);
+        genesis.authority.cosigner_mig_pubs = vec![
+            cos0_sk.verifying_key().to_bytes(),
+            cos1_sk.verifying_key().to_bytes(),
+        ];
+        genesis.servers[1].nominated_by = NominatedBy::Cosigner(0);
+        genesis.servers[2].nominated_by = NominatedBy::Cosigner(1);
+        let anchor_id = genesis.rev1_anchor_id().unwrap();
+        let sk1 = SigningKey::from_bytes(&[234; 32]);
+        let sk2 = SigningKey::from_bytes(&[235; 32]);
+        let sk3 = SigningKey::from_bytes(&[236; 32]);
+
+        let mut cert_full = sign_rev2_migration_cert(
+            &genesis,
+            &creator_mig_sk,
+            &[&sk1, &sk2, &sk3],
+            [0x45; 32],
+            1_760_150_000,
+            ProposalInitiator::Creator,
+            [0, 1],
+        );
+        let digest = cert_full.proposal.core_digest().unwrap();
+        cert_full.proposal.cosigner_cosigs = vec![
+            CosignerCosig {
+                cosigner_index: 0,
+                sig: cos0_sk.sign(&digest).to_bytes(),
+            },
+            CosignerCosig {
+                cosigner_index: 1,
+                sig: cos1_sk.sign(&digest).to_bytes(),
+            },
+        ];
+        let mut cert_stripped = cert_full.clone();
+        cert_stripped.proposal.cosigner_cosigs.truncate(1);
+
+        let (rev2_full, _) = cert_full.verify_step(&anchor_id, &genesis).unwrap();
+        let (rev2_stripped, _) = cert_stripped.verify_step(&anchor_id, &genesis).unwrap();
+        assert_eq!(
+            rev2_stripped.migration_chain[0]
+                .proposal
+                .cosigner_cosigs
+                .len(),
+            1
+        );
+
+        for (lhs, rhs) in [(&rev2_stripped, &rev2_full), (&rev2_full, &rev2_stripped)] {
+            let merged = AnchorManifest::merge_verified_pair(&anchor_id, Some(lhs), Some(rhs))
+                .unwrap()
+                .unwrap();
+            let indices: std::collections::BTreeSet<u8> = merged.migration_chain[0]
+                .proposal
+                .cosigner_cosigs
+                .iter()
+                .map(|c| c.cosigner_index)
+                .collect();
+            assert_eq!(indices, std::collections::BTreeSet::from([0u8, 1u8]));
+            assert!(merged.validate().is_ok());
+        }
+
+        // Idempotency: re-merging same cosigs in reversed order yields changed == false
+        let mut copy = rev2_full.clone();
+        let mut rev_order = rev2_full.clone();
+        rev_order.migration_chain[0]
+            .proposal
+            .cosigner_cosigs
+            .reverse();
+        assert!(!copy.merge_same_revision_locators(&rev_order).unwrap());
+
+        // Tampered cosigner_cosig is still rejected before merge
+        let mut tampered = rev2_full.clone();
+        tampered.migration_chain[0].proposal.cosigner_cosigs[1].sig[0] ^= 0xff;
+        assert_eq!(
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&rev2_stripped), Some(&tampered)),
+            Err("invalid cosigner cosig")
         );
     }
 }
