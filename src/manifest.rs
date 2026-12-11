@@ -497,6 +497,27 @@ impl AnchorManifest {
         Ok(changed)
     }
 
+    fn merge_prefix_commit_sigs_from_verified(&mut self, candidate: &AnchorManifest) -> bool {
+        let mut changed = false;
+        for (cur_cert, cand_cert) in self
+            .migration_chain
+            .iter_mut()
+            .zip(&candidate.migration_chain)
+        {
+            for cs in &cand_cert.commit_sigs {
+                if !cur_cert
+                    .commit_sigs
+                    .iter()
+                    .any(|existing| existing.lock_pub == cs.lock_pub)
+                {
+                    cur_cert.commit_sigs.push(cs.clone());
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     fn merge_same_revision_locators_verified(
         &mut self,
         candidate: &AnchorManifest,
@@ -504,7 +525,9 @@ impl AnchorManifest {
         if !self.same_identity(candidate) || !self.same_migration_history(candidate)? {
             return Err("candidate manifest does not match local manifest revision history");
         }
-        self.merge_newer_locators_from_verified(candidate)
+        let locators_changed = self.merge_newer_locators_from_verified(candidate)?;
+        let sigs_changed = self.merge_prefix_commit_sigs_from_verified(candidate);
+        Ok(locators_changed || sigs_changed)
     }
 
     /// Returns the most recent Creator activity timestamp in UTC seconds across Genesis and all
@@ -555,10 +578,12 @@ impl AnchorManifest {
                 if ma.revision > mb.revision {
                     let mut merged = ma.clone();
                     merged.merge_newer_locators_from_verified(mb)?;
+                    merged.merge_prefix_commit_sigs_from_verified(mb);
                     Ok(Some(merged))
                 } else if mb.revision > ma.revision {
                     let mut merged = mb.clone();
                     merged.merge_newer_locators_from_verified(ma)?;
+                    merged.merge_prefix_commit_sigs_from_verified(ma);
                     Ok(Some(merged))
                 } else {
                     let mut merged = ma.clone();
@@ -1505,5 +1530,110 @@ mod tests {
             .unwrap();
         assert_eq!(merged_keep.servers[1].locator_issued_at, rev2_newer_ts);
         assert_ne!(merged_keep.servers[1].locator_issued_at, older_ts);
+    }
+
+    #[test]
+    fn w6_04_merge_verified_pair_unions_commit_sigs_symmetrically_same_revision() {
+        let (anchor_id, alice_rev2, bob_rev2) = build_two_rev2_manifests_fixture();
+        // Pre-condition: alice has [s1, s2], bob has [s2, s3] -> neither alone has all 3
+        assert_eq!(alice_rev2.migration_chain[0].commit_sigs.len(), 2);
+        assert_eq!(bob_rev2.migration_chain[0].commit_sigs.len(), 2);
+
+        let sk1_pub = SigningKey::from_bytes(&[234; 32])
+            .verifying_key()
+            .to_bytes();
+        let sk2_pub = SigningKey::from_bytes(&[235; 32])
+            .verifying_key()
+            .to_bytes();
+        let sk3_pub = SigningKey::from_bytes(&[236; 32])
+            .verifying_key()
+            .to_bytes();
+
+        let ab =
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&bob_rev2))
+                .unwrap()
+                .unwrap();
+        let ba =
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&bob_rev2), Some(&alice_rev2))
+                .unwrap()
+                .unwrap();
+
+        for merged in [&ab, &ba] {
+            let pubs: std::collections::HashSet<[u8; 32]> = merged.migration_chain[0]
+                .commit_sigs
+                .iter()
+                .map(|cs| cs.lock_pub)
+                .collect();
+            assert_eq!(
+                pubs.len(),
+                3,
+                "merged commit_sigs must cover all 3 unique signers"
+            );
+            assert_eq!(merged.migration_chain[0].commit_sigs.len(), 3);
+            assert!(pubs.contains(&sk1_pub));
+            assert!(pubs.contains(&sk2_pub));
+            assert!(pubs.contains(&sk3_pub));
+            assert!(merged.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn w6_04_merge_verified_pair_unions_commit_sigs_across_revisions() {
+        let (anchor_id, alice_rev2, bob_rev2) = build_two_rev2_manifests_fixture();
+        let full_rev2 =
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&bob_rev2))
+                .unwrap()
+                .unwrap();
+        assert_eq!(full_rev2.migration_chain[0].commit_sigs.len(), 3);
+
+        let creator_mig_sk = SigningKey::from_bytes(&[230; 32]);
+        let sk1 = SigningKey::from_bytes(&[234; 32]);
+        let sk2 = SigningKey::from_bytes(&[235; 32]);
+        let sk3 = SigningKey::from_bytes(&[236; 32]);
+        let cert23 = sign_rev2_migration_cert(
+            &alice_rev2,
+            &creator_mig_sk,
+            &[&sk1, &sk2, &sk3],
+            [0x55; 32],
+            1_760_400_000,
+            crate::rotation::ProposalInitiator::Creator,
+            [0, 1],
+        );
+        let (stripped_rev3, _) = cert23.verify_step(&anchor_id, &alice_rev2).unwrap();
+        assert_eq!(stripped_rev3.migration_chain[0].commit_sigs.len(), 2);
+
+        let forward =
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&full_rev2), Some(&stripped_rev3))
+                .unwrap()
+                .unwrap();
+        let reverse =
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&stripped_rev3), Some(&full_rev2))
+                .unwrap()
+                .unwrap();
+
+        for m in [&forward, &reverse] {
+            assert_eq!(m.revision, 3);
+            assert_eq!(
+                m.migration_chain[0].commit_sigs.len(),
+                3,
+                "Rev 2->3 merge must union historical step-0 commit_sigs in both argument orders"
+            );
+            assert!(m.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn w6_04_merge_same_revision_idempotent_and_rejects_tampered_commit_sig() {
+        let (anchor_id, alice_rev2, mut bob_rev2) = build_two_rev2_manifests_fixture();
+        let mut copy = alice_rev2.clone();
+        let changed = copy.merge_same_revision_locators(&alice_rev2).unwrap();
+        assert!(!changed);
+        assert_eq!(copy, alice_rev2);
+
+        bob_rev2.migration_chain[0].commit_sigs[1].sig[0] ^= 0xff;
+        assert_eq!(
+            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&bob_rev2)),
+            Err("invalid commit_sig signature")
+        );
     }
 }
