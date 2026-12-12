@@ -1,15 +1,16 @@
 # Project Status: `humoco-proto`
 
-**Version:** `v0.1.3`  
-**Last Updated:** 2026-12-08
+**Version:** `v0.3.0`  
+**Last Updated:** 2026-12-12
 
 ## Overview
-Canonical wire formats, SHA-256 / HMAC-SHA256 / SHA3-256 / Ed25519 domain separators, quarterly retention utilities, and `#![forbid(unsafe_code)]` zero-trust Sync Lock verifiers shared across `human-money-core`, `humoco-sync`, and transitively `human-money-app` (prefix-free `did:key` protocol, `SST V5`, `701B` `LockEntry`).
+Canonical wire formats, SHA-256 / HMAC-SHA256 / SHA3-256 / Ed25519 domain separators, quarterly retention utilities, and `#![forbid(unsafe_code)]` zero-trust Static Sync-Lock verifiers shared across `human-money-core`, `humoco-sync`, and transitively `human-money-app` (prefix-free `did:key` protocol, `SST V5`, `701B` `LockEntry`, static pubkey-pinned `AnchorManifest` for `N = 1..=5` without committee rotation).
 
 ## Task Progress
 
 | ID | Task | Status | Notes |
 |---|---|---|---|
+| `PROTO-010` | Static, Pubkey-Pinned Sync-Locks without Rotation (`v0.3.0`, Plan B) | ✅ **Done** | Clean-break removal of 3-phase rotation (`src/rotation.rs`, `MigrationProposal`, `MigrationCert`, `FreezeSnapshot`, `ImportAck`, `CommitteeSignature`, `ConflictProvenance`, `AnchorAuthority`, `NominatedBy`, `manifest_revision`); simplified `AnchorManifest` to static `N = 1..=5` (`creator_root_pub`, pubkey-only `anchor_id()`, `verify_anchor_id()`, `same_identity()`, `merge_locators()`, `merge_verified_locators()`) supporting `N = 1` neutral regional servers and key-based domain relocation; trimmed `LockReceipt` to 257 bytes (`HUMOCO_LOCK_RECEIPT_V1` without `manifest_revision`); kept `701B` `LockEntry` / `CausalOutputProof` (B1) / `GenesisTicket` / `ADR-001` byte-identical. Verified with `cargo fmt`, `clippy --all-targets -D warnings`, `wasm32`, and `cargo nextest`. |
 | `PROTO-009` | `v1.0` Stabilization B1/B3 & `zero-compat` standby removal (`v0.1.3`, `0f14545`) | ✅ **Done** | B1: `CausalOutputProof::digest()` binds `SHA-256(encrypted_payload)` (`285B` hash preimage, `0` extra wire bytes on `701B` `LockEntry`); Law 3/B3: removed `AnchorManifest.successors`, `MigrationProposal.new_successors`, and `ProposalInitiator::HolderStandby`, restricted rotation/unanimity/30d takeover (`threshold <= new <= prev`) to active co-signers (`active_cosigner_indices()`), and enforced universal `threshold >= 2` monotone floor |
 | `PROTO-008` | `ConflictProvenance` wire commitment & `AnchorManifest::previous_manifest` (`v0.1.2`) | ✅ **Done** | Added `ConflictProvenance` (`RootConflict`, `DescendantQuarantine`, `DualQcLocked`) across `ConflictGroupExport`, `ResolvedSlot::Conflict`, `compute_freeze_state_hash`, `compute_import_union_state_hash`, and `resolve_import_union` (with Byzantine-safe `votes > f_both` `DualQcLocked` cross-rotation inheritance and distinct-slot provenance separation); added `AnchorManifest::previous_manifest` for self-contained `Finalize` validation |
 | `PROTO-007` | SST V5 (`HMC_TX_AUTH_V5_DOMAIN`, `701B LockEntry`), `manifest_revision` / `write_url` binding & verifier hardening (`v0.1.2`) | ✅ **Done** | Upgraded wire format to `HMC_TX_AUTH_V5_DOMAIN` & `701B LockEntry`; bound `manifest_revision` into `LockReceipt`/QC verification (`357d51d`) and `write_url` into `SyncRevocationNotice` (`2704c42`); bound `expected_entry_hash`, allowed `write_seq=0` `ConflictSeen`, and enforced same-revision equivocation checks (`0d93a10`) |

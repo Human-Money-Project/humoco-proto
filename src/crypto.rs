@@ -12,8 +12,8 @@ pub const HMC_TX_AUTH_V5_DOMAIN: &[u8] = b"HMC_TX_AUTH_V5";
 /// Sentinel placeholder string denoting the absence of a Shared-Signature Trap.
 pub const TRAP_NONE_PLACEHOLDER: &str = "none";
 
-/// Domain tag for HMAC-SHA256 derivation of an unlinkable per-anchor migration seed (`SPEC.md` §6.3).
-pub const ANCHOR_MIG_SEED_DOMAIN: &[u8] = b"HUMOCO_ANCHOR_MIG_SEED_V1:";
+/// Domain tag for HMAC-SHA256 derivation of an unlinkable per-anchor root key seed (`SPEC.md` §6.3).
+pub const ANCHOR_ROOT_SEED_DOMAIN: &[u8] = b"HUMOCO_ANCHOR_ROOT_SEED_V1:";
 
 /// Domain tag (26 bytes with trailing NUL) for canonical `anchor_id` computation (`SPEC.md` §6.3).
 ///
@@ -64,54 +64,18 @@ pub const BUCKET_STEP_DOMAIN: &[u8] = b"HUMOCO_BUCKET_STEP_V1";
 /// Domain tag for server-signed `LockReceipt` digests (`SPEC.md` §6.6).
 pub const LOCK_RECEIPT_DOMAIN: &[u8] = b"HUMOCO_LOCK_RECEIPT_V1";
 
-/// Domain tag for `MigrationProposal` core digests (`SPEC.md` §6.10, Concept §5.4).
-pub const MIGRATION_PROPOSAL_DOMAIN: &[u8] = b"HUMOCO_MIGRATION_PROP_V1";
-
-/// Domain tag for authority `MigrationVeto` digests (`SPEC.md` §6.10, Concept §5.4).
-pub const MIGRATION_VETO_DOMAIN: &[u8] = b"HUMOCO_MIGRATION_VETO_V1";
-
-/// Domain tag for signed `CreatorHeartbeat` liveness proofs (`SPEC.md` §6.10, Concept §5.4).
-pub const CREATOR_HEARTBEAT_DOMAIN: &[u8] = b"HUMOCO_CREATOR_HB_V1";
-
-/// Domain tag for server-signed `FreezeSnapshot` manifests (`SPEC.md` §6.10).
-pub const FREEZE_SNAPSHOT_DOMAIN: &[u8] = b"HUMOCO_FREEZE_SNAP_V1";
-
-/// Domain tag for deterministic bucket content hashing inside `FreezeSnapshot` (`SPEC.md` §6.10).
-pub const FREEZE_STATE_DOMAIN: &[u8] = b"HUMOCO_FREEZE_STATE_V1";
-
-/// Domain tag for deterministic imported-state commitments in `ImportAck` / `MigrationCert`.
-pub const IMPORT_UNION_STATE_DOMAIN: &[u8] = b"HUMOCO_IMPORT_STATE_V1";
-
-/// Domain tag for target-server `ImportAck` receipts (`SPEC.md` §6.10).
-pub const IMPORT_ACK_DOMAIN: &[u8] = b"HUMOCO_IMPORT_ACK_V1";
-
-/// Domain tag for old-quorum `MigrationCert` commit signatures (`SPEC.md` §6.10).
-pub const MIGRATION_CERT_DOMAIN: &[u8] = b"HUMOCO_MIGRATION_CERT_V1";
-
 /// Default baseline proof-of-work difficulty in leading zero bits for `POST ?lock` (`0` = off).
 pub const DEFAULT_LOCK_POW_BASE_BITS: u32 = 0;
 
 /// Hard upper bound on flat lock proof-of-work difficulty in leading zero bits.
 pub const MAX_LOCK_POW_BITS: u32 = 16;
 
-/// Maximum age in seconds for an un-proposed pre-freeze (`1800 s` = 30 min, Concept §5.4 / `LÜCKE-04c`).
-pub const PRE_PROPOSAL_FREEZE_TTL_SECS: u64 = 1_800;
-
-/// Mandatory proposal timelock in seconds allowing authority vetoes (`72 h`, Concept §5.4).
-pub const PROPOSAL_TIMELOCK_SECS: u64 = 72 * 3_600;
-
-/// Creator inactivity duration in seconds before co-signers may initiate rotation (`30 d`).
-pub const CREATOR_INACTIVITY_TAKEOVER_SECS: u64 = 30 * 86_400;
-
-/// Hard upper bound on `migration_chain` length to prevent unbounded manifest verification DoS.
-pub const MAX_MIGRATION_CHAIN_LEN: usize = 64;
-
 type HmacSha256 = Hmac<Sha256>;
 
-/// Derives an unlinkable 32-byte migration key seed for a specific anchor set (`SPEC.md` §6.3).
+/// Derives an unlinkable 32-byte root key seed for a specific anchor set (`SPEC.md` §6.3).
 ///
-/// Computed as `HMAC-SHA256(key = master_seed, msg = b"HUMOCO_ANCHOR_MIG_SEED_V1:" || anchor_nonce)`.
-pub fn derive_anchor_mig_seed(
+/// Computed as `HMAC-SHA256(key = master_seed, msg = b"HUMOCO_ANCHOR_ROOT_SEED_V1:" || anchor_nonce)`.
+pub fn derive_anchor_root_seed(
     master_seed: &[u8],
     anchor_nonce: &[u8],
 ) -> Result<[u8; 32], &'static str> {
@@ -119,7 +83,7 @@ pub fn derive_anchor_mig_seed(
         return Err("master_seed and anchor_nonce must not be empty");
     }
     let mut mac = HmacSha256::new_from_slice(master_seed).map_err(|_| "invalid HMAC key length")?;
-    mac.update(ANCHOR_MIG_SEED_DOMAIN);
+    mac.update(ANCHOR_ROOT_SEED_DOMAIN);
     mac.update(anchor_nonce);
     let result = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
@@ -537,12 +501,12 @@ mod tests {
     }
 
     #[test]
-    fn test_mig_seed_and_slot_bucket_file_separation() {
-        let seed_a = derive_anchor_mig_seed(b"master-secret", b"nonce-1").unwrap();
-        let seed_b = derive_anchor_mig_seed(b"master-secret", b"nonce-2").unwrap();
+    fn test_root_seed_and_slot_bucket_file_separation() {
+        let seed_a = derive_anchor_root_seed(b"master-secret", b"nonce-1").unwrap();
+        let seed_b = derive_anchor_root_seed(b"master-secret", b"nonce-2").unwrap();
         assert_ne!(seed_a, seed_b);
         assert_eq!(
-            derive_anchor_mig_seed(b"", b"nonce-1"),
+            derive_anchor_root_seed(b"", b"nonce-1"),
             Err("master_seed and anchor_nonce must not be empty")
         );
 

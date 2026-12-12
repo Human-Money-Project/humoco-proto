@@ -1,13 +1,8 @@
-//! Anchor manifest, server committee entries, and offline genesis tickets (`SPEC.md` §6.3, §6.5).
+//! Static, pubkey-pinned anchor manifest, server entries, and offline genesis tickets (`SPEC.md` §6.3, §6.5).
 
-use crate::crypto::{
-    verify_ed25519_strict, ANCHOR_MANIFEST_DOMAIN, GENESIS_TICKET_DOMAIN, MAX_MIGRATION_CHAIN_LEN,
-};
+use crate::crypto::{verify_ed25519_strict, ANCHOR_MANIFEST_DOMAIN, GENESIS_TICKET_DOMAIN};
 use crate::retention::decode_quarter;
-use crate::rotation::{verify_anchor_manifest_chain, ChainVerificationReport, MigrationCert};
-use crate::types::{
-    serde_hex_32, serde_hex_64, serde_hex_opt_32, serde_hex_vec_32, LockCommittee, LockPubKey,
-};
+use crate::types::{serde_hex_32, serde_hex_64, serde_hex_opt_32, LockCommittee, LockPubKey};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,33 +10,7 @@ use sha2::{Digest, Sha256};
 /// Maximum UTF-8 byte length permitted for a server URL in `ServerEntry`.
 pub const MAX_SERVER_URL_LEN: usize = 2048;
 
-/// Maximum number of co-signers supported per voucher anchor manifest.
-pub const MAX_COSIGNERS: usize = 32;
-
-/// Role responsible for nominating a committee server (`SPEC.md` §6.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NominatedBy {
-    /// Server slot nominated by the voucher creator.
-    Creator,
-    /// Server slot nominated by co-signer `index` in `AnchorAuthority::cosigner_mig_pubs`.
-    Cosigner(u8),
-}
-
-impl NominatedBy {
-    /// Encodes `NominatedBy` into its canonical binary byte representation (`0x00` or `0x01 || idx`).
-    pub fn write_canonical(&self, out: &mut Vec<u8>) {
-        match *self {
-            Self::Creator => out.push(0x00),
-            Self::Cosigner(idx) => {
-                out.push(0x01);
-                out.push(idx);
-            }
-        }
-    }
-}
-
-/// Public identity and endpoint coordinates of a single Sync Lock server (`SPEC.md` §6.3).
+/// Public identity and signed endpoint coordinates of a single Sync Lock server (`SPEC.md` §6.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerEntry {
     /// Authenticated write endpoint base URL (e.g., `https://host/sync.php`).
@@ -54,8 +23,6 @@ pub struct ServerEntry {
     /// Dedicated per-server Lock Channel Ed25519 public key (`S.lock_pub`).
     #[serde(with = "serde_hex_32")]
     pub lock_pub: LockPubKey,
-    /// Authority role that nominated this slot.
-    pub nominated_by: NominatedBy,
     /// UTC Unix seconds timestamp signed inside `locator_sig` (`HUMOCO-LOCK-DELEGATE-V1`).
     pub locator_issued_at: u64,
     /// Admin-signed Ed25519 delegation signature binding `(write_url, read_url, locator_issued_at)`
@@ -65,8 +32,8 @@ pub struct ServerEntry {
 }
 
 impl ServerEntry {
-    /// Validates URL policies, key encodings, signed locator delegation, and co-signer index bounds.
-    pub fn validate(&self, cosigner_count: usize) -> Result<(), &'static str> {
+    /// Validates URL policies, key encodings, and the admin-signed `HUMOCO-LOCK-DELEGATE-V1` locator delegation.
+    pub fn validate(&self) -> Result<(), &'static str> {
         if !crate::crypto::is_valid_locator_url(&self.write_url) {
             return Err("invalid server write_url locator");
         }
@@ -92,82 +59,43 @@ impl ServerEntry {
         if !verify_ed25519_strict(&self.admin_pub, delegate_msg.as_bytes(), &self.locator_sig) {
             return Err("invalid server locator_sig delegation signature");
         }
-        if let NominatedBy::Cosigner(idx) = self.nominated_by {
-            if usize::from(idx) >= cosigner_count {
-                return Err("cosigner nomination index out of range");
-            }
-        }
         Ok(())
     }
 
     /// Returns `true` when two server entries represent the same cryptographic operator identity
-    /// (`admin_pub`, `lock_pub`, and `nominated_by`), ignoring mutable locator URLs.
+    /// (`admin_pub` and `lock_pub`), ignoring mutable locator URLs and delegation signatures.
     pub fn same_identity(&self, other: &Self) -> bool {
-        self.admin_pub == other.admin_pub
-            && self.lock_pub == other.lock_pub
-            && self.nominated_by == other.nominated_by
+        self.admin_pub == other.admin_pub && self.lock_pub == other.lock_pub
     }
 
-    /// Appends the canonical byte encoding used inside `HUMOCO_ANCHOR_MANIFEST_V1` (`SPEC.md` §6.3).
+    /// Appends the canonical 64-byte pubkey-only encoding used inside `HUMOCO_ANCHOR_MANIFEST_V1` (`SPEC.md` §6.3).
     ///
     /// Intentionally excludes mutable locator URLs (`write_url`/`read_url`) so server domain
     /// relocations preserve the voucher's immutable `anchor_id`.
     pub fn write_canonical(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.admin_pub);
         out.extend_from_slice(&self.lock_pub);
-        self.nominated_by.write_canonical(out);
     }
 }
 
-/// Unlinkable per-anchor migration public keys for the creator and optional co-signers (`SPEC.md` §6.3).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnchorAuthority {
-    /// Creator unlinkable migration key (`creator_mig_pub`).
-    #[serde(with = "serde_hex_32")]
-    pub creator_mig_pub: [u8; 32],
-    /// Per-cosigner unlinkable migration keys, indexed identically to `NominatedBy::Cosigner(idx)`.
-    #[serde(with = "serde_hex_vec_32")]
-    pub cosigner_mig_pubs: Vec<[u8; 32]>,
-}
-
-impl AnchorAuthority {
-    /// Validates Ed25519 public key encodings and co-signer count limits.
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if VerifyingKey::from_bytes(&self.creator_mig_pub).is_err() {
-            return Err("invalid creator_mig_pub Ed25519 key");
-        }
-        if self.cosigner_mig_pubs.len() > MAX_COSIGNERS {
-            return Err("too many cosigners");
-        }
-        for (i, g) in self.cosigner_mig_pubs.iter().enumerate() {
-            if VerifyingKey::from_bytes(g).is_err() {
-                return Err("invalid cosigner_mig_pub Ed25519 key");
-            }
-            if *g == self.creator_mig_pub || self.cosigner_mig_pubs[..i].contains(g) {
-                return Err("duplicate migration authority key");
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Voucher-pinned Sync Lock committee manifest (`SPEC.md` §6.3, Concept §4.1–4.2).
+/// Static, voucher-pinned Sync Lock committee manifest (`SPEC.md` §6.3).
+///
+/// Supports both single highly-available regional servers (`N = 1, Q = 1`) and static
+/// multi-server committees (`N = 2..=5, 2 * Q > N`). Server domain relocations preserve the
+/// immutable `anchor_id` via signed `HUMOCO-LOCK-DELEGATE-V1` locator updates.
 ///
 /// **Architectural Invariant (ADR-001):** Intentionally models only Sync-Lock committees (`1..=5`
 /// HTTPS servers) with NO `backend_type` or `version` field. Alternative L2 backends (such as a
 /// future HMNN mesh) branch above the manifest via distinct domain tags on `Voucher.layer2_anchor`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorManifest {
-    /// Manifest revision (`1` at Genesis; incremented monotonically on rotation).
-    pub revision: u64,
     /// Quorum threshold `Q` (`1 <= Q <= N`, `2 * Q > N`).
     pub threshold: u8,
-    /// Active Sync Lock committee servers (`1 <= N <= 5`).
+    /// Immutable Sync Lock committee servers (`1 <= N <= 5`).
     pub servers: Vec<ServerEntry>,
-    /// Creator and co-signer migration authorization public keys.
-    pub authority: AnchorAuthority,
-    /// Ordered migration certificates linking Genesis Revision 1 to `revision` (empty when `revision == 1`).
-    pub migration_chain: Vec<MigrationCert>,
+    /// Unlinkable per-anchor creator root authorization public key (`HUMOCO_ROOT_MIG_AUTH_V1`).
+    #[serde(with = "serde_hex_32")]
+    pub creator_root_pub: [u8; 32],
     /// Manifest creation timestamp in UTC Unix milliseconds.
     pub issued_at_ms: u64,
     /// Immutable bucket lock retention quarter (`YYYY-QN` encoded as `year * 4 + (q - 1)`).
@@ -175,185 +103,25 @@ pub struct AnchorManifest {
 }
 
 impl AnchorManifest {
-    /// Returns the sorted list of active co-signer indices (`prev_cnt > 0` in `self.servers`, B3).
-    pub fn active_cosigner_indices(&self) -> Vec<u8> {
-        let mut active = Vec::new();
-        for idx_usize in 0..self.authority.cosigner_mig_pubs.len() {
-            if let Ok(idx) = u8::try_from(idx_usize) {
-                if self
-                    .servers
-                    .iter()
-                    .any(|s| s.nominated_by == NominatedBy::Cosigner(idx))
-                {
-                    active.push(idx);
-                }
-            }
-        }
-        active
-    }
-
-    /// Validates structural fields, committee bounds, authority keys, URLs, and chain length
-    /// without recursing into embedded `migration_chain` certificates.
-    pub fn validate_local(&self) -> Result<(), &'static str> {
-        if self.revision == 0 {
-            return Err("manifest revision must be >= 1");
-        }
-        if self.migration_chain.len() > MAX_MIGRATION_CHAIN_LEN {
-            return Err("migration_chain exceeds maximum length");
-        }
-        if self.revision == 1 && !self.migration_chain.is_empty() {
-            return Err("revision 1 manifest must have empty migration_chain");
-        }
-        if self.revision > 1 && self.migration_chain.len() != (self.revision - 1) as usize {
-            return Err("migration_chain length does not match revision");
-        }
+    /// Validates committee bounds, `creator_root_pub`, retention quarter, and every `ServerEntry`.
+    pub fn validate(&self) -> Result<(), &'static str> {
         if self.issued_at_ms == 0 {
             return Err("manifest issued_at_ms must be positive");
         }
         decode_quarter(self.retain_until_quarter)?;
-        self.authority.validate()?;
-
+        if VerifyingKey::from_bytes(&self.creator_root_pub).is_err() {
+            return Err("invalid creator_root_pub Ed25519 key");
+        }
         let committee = self.committee()?;
         committee.validate()?;
 
-        let cosigner_count = self.authority.cosigner_mig_pubs.len();
         for server in &self.servers {
-            server.validate(cosigner_count)?;
+            server.validate()?;
         }
         Ok(())
     }
 
-    /// Validates all committee, authority, retention, and full cryptographic `migration_chain` invariants.
-    pub fn validate(&self) -> Result<(), &'static str> {
-        self.verify_chain_report().map(|_| ())
-    }
-
-    /// Verifies the manifest structurally and cryptographically from Genesis Rev 1, returning the
-    /// full [`ChainVerificationReport`].
-    pub fn verify_chain_report(&self) -> Result<ChainVerificationReport, &'static str> {
-        self.validate_local()?;
-        if self.revision == 1 {
-            let anchor_id = self.rev1_anchor_id()?;
-            return Ok(ChainVerificationReport {
-                anchor_id,
-                cosigner_protection_reduced: false,
-                historical_committees: vec![self.committee()?],
-            });
-        }
-        let genesis = self
-            .migration_chain
-            .first()
-            .and_then(|cert| cert.genesis_manifest.as_deref())
-            .ok_or("multi-revision manifest missing genesis_manifest in migration_chain[0]")?;
-        genesis.validate_local()?;
-        if genesis.revision != 1 {
-            return Err("embedded genesis_manifest must be revision 1");
-        }
-        let expected_anchor = genesis.rev1_anchor_id()?;
-        verify_anchor_manifest_chain(self, &expected_anchor)
-    }
-
-    /// Extracts and verifies the immutable Genesis revision-1 `anchor_id` for both
-    /// `revision == 1` manifests and multi-revision rotated manifests.
-    pub fn effective_anchor_id(&self) -> Result<[u8; 32], &'static str> {
-        self.verify_chain_report().map(|r| r.anchor_id)
-    }
-
-    /// Reconstructs and cryptographically verifies the immediate predecessor manifest (`from_rev`)
-    /// from `self.migration_chain` (`self.revision >= 2`).
-    pub fn previous_manifest(&self) -> Result<Self, &'static str> {
-        self.validate_local()?;
-        let (last_cert, prefix_certs) = self
-            .migration_chain
-            .split_last()
-            .ok_or("previous_manifest requires revision >= 2 and non-empty migration_chain")?;
-        let genesis = self
-            .migration_chain
-            .first()
-            .and_then(|c| c.genesis_manifest.as_deref())
-            .ok_or("multi-revision manifest missing genesis_manifest in migration_chain[0]")?;
-        genesis.validate_local()?;
-        if genesis.revision != 1 {
-            return Err("migration_chain[0].genesis_manifest must be revision 1");
-        }
-        let anchor_id = genesis.rev1_anchor_id()?;
-        let mut current = genesis.clone();
-        for cert in prefix_certs {
-            let (next, _) = cert.verify_step_with_verified_prev(&anchor_id, &current)?;
-            current = next;
-        }
-        if current.revision != last_cert.proposal.from_rev {
-            return Err("previous_manifest revision mismatch with latest MigrationCert");
-        }
-        let (expected_self, _) = last_cert.verify_step_with_verified_prev(&anchor_id, &current)?;
-        if !expected_self.same_identity(self) {
-            return Err("manifest header fields do not match end of verified migration_chain");
-        }
-        Ok(current)
-    }
-
-    /// Verifies that this manifest cryptographically links back to `expected_anchor_id` at Genesis Rev 1.
-    pub fn verify_anchor_id(
-        &self,
-        expected_anchor_id: &[u8; 32],
-    ) -> Result<ChainVerificationReport, &'static str> {
-        verify_anchor_manifest_chain(self, expected_anchor_id)
-    }
-
-    /// Returns all cryptographically verified `LockCommittee` snapshots across `Rev 1..=self.revision`.
-    pub fn verified_committees(&self) -> Result<Vec<LockCommittee>, &'static str> {
-        self.verify_chain_report().map(|r| r.historical_committees)
-    }
-
-    /// Returns the cryptographically verified `LockCommittee` for exact 1-based `revision` (`1..=self.revision`).
-    pub fn committee_for_revision(&self, revision: u64) -> Result<LockCommittee, &'static str> {
-        if revision == 0 || revision > self.revision {
-            return Err("manifest_revision out of range");
-        }
-        let historical = self.verified_committees()?;
-        let idx = usize::try_from(revision - 1).map_err(|_| "manifest_revision overflow")?;
-        historical
-            .get(idx)
-            .cloned()
-            .ok_or("manifest_revision out of range")
-    }
-
-    /// Returns the cryptographically verified `ServerEntry` slice for exact 1-based `revision`
-    /// (`1..=self.revision`), rejecting out-of-range revisions or unverified migration chains.
-    pub fn servers_for_revision(&self, revision: u64) -> Result<&[ServerEntry], &'static str> {
-        if revision == 0 || revision > self.revision {
-            return Err("manifest_revision out of range");
-        }
-        self.verify_chain_report()?;
-        if revision == self.revision {
-            return Ok(&self.servers);
-        }
-        if revision == 1 {
-            let genesis = self
-                .migration_chain
-                .first()
-                .and_then(|cert| cert.genesis_manifest.as_deref())
-                .ok_or("multi-revision manifest missing genesis_manifest in migration_chain[0]")?;
-            return Ok(&genesis.servers);
-        }
-        let idx = usize::try_from(revision - 2).map_err(|_| "manifest_revision overflow")?;
-        let cert = self
-            .migration_chain
-            .get(idx)
-            .ok_or("manifest_revision out of range")?;
-        if cert.proposal.to_rev != revision {
-            return Err("migration_chain revision index mismatch");
-        }
-        Ok(&cert.proposal.new_servers)
-    }
-
-    /// Returns `true` if any migration along the verified chain reduced co-signer protection.
-    pub fn has_reduced_cosigner_protection(&self) -> Result<bool, &'static str> {
-        self.verify_chain_report()
-            .map(|r| r.cosigner_protection_reduced)
-    }
-
-    /// Extracts the `LockCommittee` view (`members`, `threshold`) from `self.servers`.
+    /// Extracts and validates the `LockCommittee` view (`members`, `threshold`) from `self.servers`.
     pub fn committee(&self) -> Result<LockCommittee, &'static str> {
         let committee = LockCommittee {
             members: self.servers.iter().map(|s| s.lock_pub).collect(),
@@ -363,47 +131,45 @@ impl AnchorManifest {
         Ok(committee)
     }
 
-    /// Computes the canonical 32-byte `anchor_id` (`HUMOCO_ANCHOR_MANIFEST_V1`) matching
-    /// Layer 1 `voucher.layer2_anchor` (`SPEC.md` §6.3).
+    /// Computes the canonical 32-byte pubkey-only `anchor_id` (`HUMOCO_ANCHOR_MANIFEST_V1`)
+    /// matching Layer 1 `voucher.layer2_anchor` (`SPEC.md` §6.3).
     ///
     /// Domain separation (`ANCHOR_MANIFEST_DOMAIN`) keeps `Voucher.layer2_anchor` opaque and
     /// allows future L2 backends to introduce separate anchor formats under distinct domain tags
     /// (`ADR-001`) without breaking `AnchorManifest` or Layer 1.
-    pub fn rev1_anchor_id(&self) -> Result<[u8; 32], &'static str> {
-        if self.revision != 1 {
-            return Err("rev1_anchor_id must be computed on revision 1 manifest");
-        }
-        self.validate_local()?;
+    pub fn anchor_id(&self) -> Result<[u8; 32], &'static str> {
+        self.validate()?;
 
         let mut buf = Vec::with_capacity(512);
         buf.extend_from_slice(ANCHOR_MANIFEST_DOMAIN);
-        buf.extend_from_slice(&1u64.to_le_bytes());
         buf.push(self.threshold);
         let server_count = u8::try_from(self.servers.len()).map_err(|_| "server count overflow")?;
         buf.push(server_count);
         for server in &self.servers {
             server.write_canonical(&mut buf);
         }
-        buf.extend_from_slice(&self.authority.creator_mig_pub);
-        let g_count = u8::try_from(self.authority.cosigner_mig_pubs.len())
-            .map_err(|_| "cosigner count overflow")?;
-        buf.push(g_count);
-        for g in &self.authority.cosigner_mig_pubs {
-            buf.extend_from_slice(g);
-        }
+        buf.extend_from_slice(&self.creator_root_pub);
         buf.extend_from_slice(&self.issued_at_ms.to_le_bytes());
         buf.extend_from_slice(&self.retain_until_quarter.to_le_bytes());
 
         Ok(Sha256::digest(&buf).into())
     }
 
-    /// Returns `true` when two manifests share identical revision, threshold, authority,
-    /// `issued_at_ms`, retention quarter, and ordered active server identities
-    /// (`same_identity`), ignoring mutable server locator URLs and locator signatures.
+    /// Verifies that this manifest is valid and its canonical `anchor_id()` equals `expected_anchor_id`.
+    pub fn verify_anchor_id(&self, expected_anchor_id: &[u8; 32]) -> Result<(), &'static str> {
+        let actual = self.anchor_id()?;
+        if actual != *expected_anchor_id {
+            return Err("manifest anchor_id mismatch");
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when two manifests share identical threshold, `creator_root_pub`,
+    /// `issued_at_ms`, retention quarter, and ordered server identities (`admin_pub`, `lock_pub`),
+    /// ignoring mutable server locator URLs and locator signatures.
     pub fn same_identity(&self, other: &Self) -> bool {
-        self.revision == other.revision
-            && self.threshold == other.threshold
-            && self.authority == other.authority
+        self.threshold == other.threshold
+            && self.creator_root_pub == other.creator_root_pub
             && self.issued_at_ms == other.issued_at_ms
             && self.retain_until_quarter == other.retain_until_quarter
             && self.servers.len() == other.servers.len()
@@ -414,162 +180,30 @@ impl AnchorManifest {
                 .all(|(a, b)| a.same_identity(b))
     }
 
-    fn genesis_anchor_id(&self) -> Result<[u8; 32], &'static str> {
-        if self.revision == 1 {
-            self.rev1_anchor_id()
-        } else {
-            self.migration_chain
-                .first()
-                .and_then(|c| c.genesis_manifest.as_deref())
-                .ok_or("multi-revision manifest missing genesis_manifest")?
-                .rev1_anchor_id()
-        }
-    }
-
-    fn shares_chain_prefix_structural(&self, other: &Self) -> Result<bool, &'static str> {
-        if self.genesis_anchor_id()? != other.genesis_anchor_id()? {
-            return Ok(false);
-        }
-        let min_len = self.migration_chain.len().min(other.migration_chain.len());
-        for (a, b) in self.migration_chain[..min_len]
-            .iter()
-            .zip(&other.migration_chain[..min_len])
-        {
-            if a.anchor_id != b.anchor_id
-                || a.proposal.core_digest()? != b.proposal.core_digest()?
-                || a.imported_state_hash != b.imported_state_hash
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Returns `true` iff both manifests share an identical migration history prefix up to
-    /// `min(self.migration_chain.len(), other.migration_chain.len())`, comparing genesis
-    /// `rev1_anchor_id`, `anchor_id`, `proposal.core_digest()`, and `imported_state_hash`.
-    pub fn shares_chain_prefix(&self, other: &Self) -> Result<bool, &'static str> {
+    /// Merges newer admin-signed `(write_url, read_url, locator_issued_at, locator_sig)` locators
+    /// from a verified candidate manifest with identical cryptographic identity.
+    pub fn merge_locators(&mut self, candidate: &AnchorManifest) -> Result<bool, &'static str> {
         self.validate()?;
-        other.validate()?;
-        self.shares_chain_prefix_structural(other)
-    }
-
-    /// Compares canonical migration step identities `(genesis rev1_anchor_id, proposal core_digest,
-    /// imported_state_hash)` while ignoring non-deterministic Phase-3 `commit_sigs` subsets/timestamps.
-    pub fn same_migration_history(&self, other: &Self) -> Result<bool, &'static str> {
-        if self.migration_chain.len() != other.migration_chain.len() {
-            return Ok(false);
-        }
-        self.shares_chain_prefix_structural(other)
-    }
-
-    /// Merges newer signed `(write_url, read_url, locator_issued_at, locator_sig)` locators from
-    /// a candidate manifest of identical `revision` and operator/committee identity.
-    pub fn merge_same_revision_locators(
-        &mut self,
-        candidate: &AnchorManifest,
-    ) -> Result<bool, &'static str> {
         candidate.validate()?;
-        self.merge_same_revision_locators_verified(candidate)
-    }
-
-    fn merge_newer_locators_from_verified(
-        &mut self,
-        candidate: &AnchorManifest,
-    ) -> Result<bool, &'static str> {
+        if !self.same_identity(candidate) {
+            return Err("candidate manifest does not match local manifest identity");
+        }
         let mut changed = false;
-        for cur in &mut self.servers {
-            if let Some(cand) = candidate
-                .servers
-                .iter()
-                .find(|s| s.admin_pub == cur.admin_pub && s.lock_pub == cur.lock_pub)
-            {
-                if cand.locator_issued_at > cur.locator_issued_at {
-                    cand.validate(self.authority.cosigner_mig_pubs.len())?;
-                    cur.write_url = cand.write_url.clone();
-                    cur.read_url = cand.read_url.clone();
-                    cur.locator_issued_at = cand.locator_issued_at;
-                    cur.locator_sig = cand.locator_sig;
-                    changed = true;
-                }
+        for (cur, cand) in self.servers.iter_mut().zip(&candidate.servers) {
+            if cand.locator_issued_at > cur.locator_issued_at {
+                cur.write_url = cand.write_url.clone();
+                cur.read_url = cand.read_url.clone();
+                cur.locator_issued_at = cand.locator_issued_at;
+                cur.locator_sig = cand.locator_sig;
+                changed = true;
             }
         }
         Ok(changed)
     }
 
-    fn merge_prefix_commit_sigs_from_verified(&mut self, candidate: &AnchorManifest) -> bool {
-        let mut changed = false;
-        for (cur_cert, cand_cert) in self
-            .migration_chain
-            .iter_mut()
-            .zip(&candidate.migration_chain)
-        {
-            for cs in &cand_cert.commit_sigs {
-                if !cur_cert
-                    .commit_sigs
-                    .iter()
-                    .any(|existing| existing.lock_pub == cs.lock_pub)
-                {
-                    cur_cert.commit_sigs.push(cs.clone());
-                    changed = true;
-                }
-            }
-            for cc in &cand_cert.proposal.cosigner_cosigs {
-                if !cur_cert
-                    .proposal
-                    .cosigner_cosigs
-                    .iter()
-                    .any(|existing| existing.cosigner_index == cc.cosigner_index)
-                {
-                    cur_cert.proposal.cosigner_cosigs.push(cc.clone());
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-
-    fn merge_same_revision_locators_verified(
-        &mut self,
-        candidate: &AnchorManifest,
-    ) -> Result<bool, &'static str> {
-        if !self.same_identity(candidate) || !self.same_migration_history(candidate)? {
-            return Err("candidate manifest does not match local manifest revision history");
-        }
-        let locators_changed = self.merge_newer_locators_from_verified(candidate)?;
-        let sigs_changed = self.merge_prefix_commit_sigs_from_verified(candidate);
-        Ok(locators_changed || sigs_changed)
-    }
-
-    /// Returns the most recent Creator activity timestamp in UTC seconds across Genesis and all
-    /// verified `ProposalInitiator::Creator` steps in `migration_chain`.
-    pub fn latest_creator_activity_secs(&self) -> Result<u64, &'static str> {
-        self.validate()?;
-        let mut latest = if self.revision == 1 {
-            self.issued_at_ms / 1_000
-        } else {
-            let genesis = self
-                .migration_chain
-                .first()
-                .and_then(|c| c.genesis_manifest.as_deref())
-                .ok_or("multi-revision manifest missing genesis_manifest")?;
-            genesis.issued_at_ms / 1_000
-        };
-        for cert in &self.migration_chain {
-            if matches!(
-                cert.proposal.initiator,
-                crate::rotation::ProposalInitiator::Creator
-            ) {
-                latest = latest.max(cert.proposal.proposed_at);
-            }
-        }
-        Ok(latest)
-    }
-
-    /// Verifies and selects the best manifest between two optional verified candidates sharing
-    /// `anchor_id`, merging newer verified server locators cleanly across both same-revision
-    /// and cross-revision manifests.
-    pub fn merge_verified_pair(
+    /// Verifies two optional manifest candidates against `anchor_id` and returns a single manifest
+    /// combining the newest admin-signed locators per server (`write_url`/`read_url`).
+    pub fn merge_verified_locators(
         anchor_id: &[u8; 32],
         a: Option<&Self>,
         b: Option<&Self>,
@@ -583,24 +217,9 @@ impl AnchorManifest {
             (Some(ma), Some(mb)) => {
                 ma.verify_anchor_id(anchor_id)?;
                 mb.verify_anchor_id(anchor_id)?;
-                if !ma.shares_chain_prefix(mb)? {
-                    return Err("conflicting AnchorManifest migration_chain fork");
-                }
-                if ma.revision > mb.revision {
-                    let mut merged = ma.clone();
-                    merged.merge_newer_locators_from_verified(mb)?;
-                    merged.merge_prefix_commit_sigs_from_verified(mb);
-                    Ok(Some(merged))
-                } else if mb.revision > ma.revision {
-                    let mut merged = mb.clone();
-                    merged.merge_newer_locators_from_verified(ma)?;
-                    merged.merge_prefix_commit_sigs_from_verified(ma);
-                    Ok(Some(merged))
-                } else {
-                    let mut merged = ma.clone();
-                    merged.merge_same_revision_locators_verified(mb)?;
-                    Ok(Some(merged))
-                }
+                let mut merged = ma.clone();
+                merged.merge_locators(mb)?;
+                Ok(Some(merged))
             }
         }
     }
@@ -619,7 +238,7 @@ pub struct GenesisTicket {
     /// Issuing server's Lock Channel public key (`S.lock_pub`).
     #[serde(with = "serde_hex_32")]
     pub lock_pub: LockPubKey,
-    /// Optional single-voucher binding (`derive_slot(anchor_id, init_ds_tag)`); mandatory for co-signed buckets.
+    /// Optional single-voucher binding (`derive_slot(anchor_id, init_ds_tag)`).
     #[serde(default, with = "serde_hex_opt_32")]
     pub bound_root_slot: Option<[u8; 32]>,
     /// Server Ed25519 signature (`S.lock_sk`) over `GenesisTicket::digest()`.
@@ -665,7 +284,7 @@ mod tests {
     use crate::retention::encode_quarter;
     use ed25519_dalek::{Signer, SigningKey};
 
-    fn sample_server(seed: u8, role: NominatedBy) -> ServerEntry {
+    fn sample_server(seed: u8) -> ServerEntry {
         let admin_sk = SigningKey::from_bytes(&[seed; 32]);
         let admin = admin_sk.verifying_key().to_bytes();
         let lock = SigningKey::from_bytes(&[seed.wrapping_add(100); 32])
@@ -687,52 +306,98 @@ mod tests {
             read_url,
             admin_pub: admin,
             lock_pub: lock,
-            nominated_by: role,
             locator_issued_at,
             locator_sig,
         }
     }
 
+    fn relocate_server(
+        entry: &mut ServerEntry,
+        admin_sk: &SigningKey,
+        write_url: &str,
+        read_url: &str,
+        ts: u64,
+    ) {
+        entry.write_url = write_url.to_string();
+        entry.read_url = read_url.to_string();
+        entry.locator_issued_at = ts;
+        let msg = crate::crypto::format_lock_delegate_message(
+            &entry.admin_pub,
+            &entry.lock_pub,
+            &entry.write_url,
+            &entry.read_url,
+            entry.locator_issued_at,
+        );
+        entry.locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
+    }
+
     fn sample_manifest() -> AnchorManifest {
-        let creator_mig_pub = SigningKey::from_bytes(&[201; 32])
-            .verifying_key()
-            .to_bytes();
-        let g0_mig_pub = SigningKey::from_bytes(&[202; 32])
+        let creator_root_pub = SigningKey::from_bytes(&[201; 32])
             .verifying_key()
             .to_bytes();
         AnchorManifest {
-            revision: 1,
             threshold: 2,
-            servers: vec![
-                sample_server(1, NominatedBy::Creator),
-                sample_server(2, NominatedBy::Cosigner(0)),
-                sample_server(3, NominatedBy::Cosigner(0)),
-            ],
-            authority: AnchorAuthority {
-                creator_mig_pub,
-                cosigner_mig_pubs: vec![g0_mig_pub],
-            },
-            migration_chain: Vec::new(),
+            servers: vec![sample_server(1), sample_server(2), sample_server(3)],
+            creator_root_pub,
             issued_at_ms: 1_794_916_800_000,
             retain_until_quarter: encode_quarter(2031, 2).unwrap(),
         }
     }
 
     #[test]
+    fn test_manifest_n1_single_server_normal_case_and_relocation() {
+        let admin_sk = SigningKey::from_bytes(&[7; 32]);
+        let creator_root_pub = SigningKey::from_bytes(&[205; 32])
+            .verifying_key()
+            .to_bytes();
+        let m1 = AnchorManifest {
+            threshold: 1,
+            servers: vec![sample_server(7)],
+            creator_root_pub,
+            issued_at_ms: 1_794_916_800_000,
+            retain_until_quarter: encode_quarter(2031, 4).unwrap(),
+        };
+        let id1 = m1.anchor_id().unwrap();
+        let committee = m1.committee().unwrap();
+        assert_eq!(committee.members.len(), 1);
+        assert_eq!(committee.threshold, 1);
+        assert_eq!(committee.needed_trusted(), 1);
+
+        let mut moved = m1.clone();
+        relocate_server(
+            &mut moved.servers[0],
+            &admin_sk,
+            "https://regional-ha.example.org/sync.php",
+            "https://regional-ha.example.org/locks",
+            m1.servers[0].locator_issued_at + 300,
+        );
+        assert_eq!(moved.anchor_id().unwrap(), id1);
+        assert!(moved.verify_anchor_id(&id1).is_ok());
+
+        let merged = AnchorManifest::merge_verified_locators(&id1, Some(&m1), Some(&moved))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            merged.servers[0].write_url,
+            "https://regional-ha.example.org/sync.php"
+        );
+    }
+
+    #[test]
     fn test_manifest_anchor_id_is_deterministic_and_sensitive() {
         let m1 = sample_manifest();
-        let id1 = m1.rev1_anchor_id().unwrap();
-        assert_eq!(id1, m1.rev1_anchor_id().unwrap());
+        let id1 = m1.anchor_id().unwrap();
+        assert_eq!(id1, m1.anchor_id().unwrap());
 
         let mut m2 = m1.clone();
         m2.retain_until_quarter += 1;
-        assert_ne!(id1, m2.rev1_anchor_id().unwrap());
+        assert_ne!(id1, m2.anchor_id().unwrap());
+        assert_eq!(
+            m2.verify_anchor_id(&id1),
+            Err("manifest anchor_id mismatch")
+        );
 
-        let mut m3 = m1.clone();
-        m3.servers[1].nominated_by = NominatedBy::Creator;
-        assert_ne!(id1, m3.rev1_anchor_id().unwrap());
-
-        // Invalid threshold / co-signer bounds rejected
+        // Invalid threshold rejected
         let mut bad_q = m1.clone();
         bad_q.threshold = 1; // 2*1 <= 3
         assert_eq!(
@@ -740,44 +405,32 @@ mod tests {
             "committee threshold must satisfy 2 * threshold > members.len()"
         );
 
-        let mut bad_g = m1.clone();
-        bad_g.servers[1].nominated_by = NominatedBy::Cosigner(1);
-        assert_eq!(
-            bad_g.validate().unwrap_err(),
-            "cosigner nomination index out of range"
-        );
-
         // JSON roundtrip preserves exact anchor_id
         let json = serde_json::to_string(&m1).unwrap();
         let decoded: AnchorManifest = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.rev1_anchor_id().unwrap(), id1);
+        assert_eq!(decoded.anchor_id().unwrap(), id1);
 
-        // Relocating locator URLs with identical keys/nomination and valid admin signature preserves anchor_id
+        // Relocating locator URLs with identical keys and valid admin signature preserves anchor_id
         let admin_sk_0 = SigningKey::from_bytes(&[1; 32]);
         let mut relocated = m1.clone();
-        relocated.servers[0].write_url = "https://moved-s1.example/sync.php".into();
-        relocated.servers[0].read_url = "https://moved-s1.example/d-0001".into();
-        relocated.servers[0].locator_issued_at += 10;
-        let reloc_msg = crate::crypto::format_lock_delegate_message(
-            &relocated.servers[0].admin_pub,
-            &relocated.servers[0].lock_pub,
-            &relocated.servers[0].write_url,
-            &relocated.servers[0].read_url,
-            relocated.servers[0].locator_issued_at,
+        relocate_server(
+            &mut relocated.servers[0],
+            &admin_sk_0,
+            "https://moved-s1.example/sync.php",
+            "https://moved-s1.example/d-0001",
+            m1.servers[0].locator_issued_at + 10,
         );
-        relocated.servers[0].locator_sig = admin_sk_0.sign(reloc_msg.as_bytes()).to_bytes();
         relocated.validate().unwrap();
-        assert_eq!(relocated.rev1_anchor_id().unwrap(), id1);
+        assert_eq!(relocated.anchor_id().unwrap(), id1);
         assert!(relocated.servers[0].same_identity(&m1.servers[0]));
     }
 
     #[test]
     fn test_server_entry_locator_signature_and_url_policy() {
         let m1 = sample_manifest();
-        let anchor_id = m1.rev1_anchor_id().unwrap();
+        let anchor_id = m1.anchor_id().unwrap();
         m1.validate().unwrap();
 
-        // 1. Unsigned URL tampering (read_url or write_url) must fail both validate() and verify_anchor_id().
         let mut tampered_write = m1.clone();
         tampered_write.servers[0].write_url = "https://evil-proxy.tld/sync.php".into();
         assert_eq!(
@@ -795,54 +448,32 @@ mod tests {
             tampered_read.validate(),
             Err("invalid server locator_sig delegation signature")
         );
-        assert_eq!(
-            tampered_read.verify_anchor_id(&anchor_id),
-            Err("invalid server locator_sig delegation signature")
-        );
 
-        // 2. Non-loopback http://, credentials in URL, whitespace/control chars, and locator_issued_at == 0 rejected even if signed.
         let admin_sk = SigningKey::from_bytes(&[1; 32]);
-        for (bad_url, expected_err) in [
-            (
-                "http://evil.example/sync.php",
-                "invalid server write_url locator",
-            ),
-            (
-                "https://user:pass@s1.example/sync.php",
-                "invalid server write_url locator",
-            ),
-            (
-                "https://s1.example/sync.php?a=1 2",
-                "invalid server write_url locator",
-            ),
+        for bad_url in [
+            "http://s1.example/sync.php",
+            "https://user:pass@s1.example/sync.php",
+            "https://s1.example/sync.php\nInjected",
         ] {
             let mut bad = m1.clone();
-            bad.servers[0].write_url = bad_url.into();
-            let msg = crate::crypto::format_lock_delegate_message(
-                &bad.servers[0].admin_pub,
-                &bad.servers[0].lock_pub,
-                &bad.servers[0].write_url,
-                &bad.servers[0].read_url,
-                bad.servers[0].locator_issued_at,
+            relocate_server(
+                &mut bad.servers[0],
+                &admin_sk,
+                bad_url,
+                &m1.servers[0].read_url,
+                m1.servers[0].locator_issued_at + 1,
             );
-            bad.servers[0].locator_sig = admin_sk.sign(msg.as_bytes()).to_bytes();
-            assert_eq!(
-                bad.validate(),
-                Err(expected_err),
-                "invalid locator URL must be rejected: {bad_url}"
-            );
+            assert_eq!(bad.validate(), Err("invalid server write_url locator"));
         }
 
         let mut zero_ts = m1.clone();
-        zero_ts.servers[0].locator_issued_at = 0;
-        let msg0 = crate::crypto::format_lock_delegate_message(
-            &zero_ts.servers[0].admin_pub,
-            &zero_ts.servers[0].lock_pub,
-            &zero_ts.servers[0].write_url,
-            &zero_ts.servers[0].read_url,
+        relocate_server(
+            &mut zero_ts.servers[0],
+            &admin_sk,
+            &m1.servers[0].write_url,
+            &m1.servers[0].read_url,
             0,
         );
-        zero_ts.servers[0].locator_sig = admin_sk.sign(msg0.as_bytes()).to_bytes();
         assert_eq!(
             zero_ts.validate(),
             Err("server locator_issued_at must be positive")
@@ -850,889 +481,89 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_same_revision_locators_handles_parallel_moves_and_rejects_stale_or_invalid() {
-        let mut base = sample_manifest();
-        let cand_s1_newer = {
-            let mut c = base.clone();
-            let admin_sk_1 = SigningKey::from_bytes(&[1; 32]);
-            c.servers[0].write_url = "https://moved-1.example/sync.php".into();
-            c.servers[0].locator_issued_at += 100;
-            let msg = crate::crypto::format_lock_delegate_message(
-                &c.servers[0].admin_pub,
-                &c.servers[0].lock_pub,
-                &c.servers[0].write_url,
-                &c.servers[0].read_url,
-                c.servers[0].locator_issued_at,
-            );
-            c.servers[0].locator_sig = admin_sk_1.sign(msg.as_bytes()).to_bytes();
-            c
-        };
-        let cand_s2_newer = {
-            let mut c = base.clone();
-            let admin_sk_2 = SigningKey::from_bytes(&[2; 32]);
-            c.servers[1].write_url = "https://moved-2.example/sync.php".into();
-            c.servers[1].locator_issued_at += 50; // Note: smaller than S1's +100, yet newer for S2!
-            let msg = crate::crypto::format_lock_delegate_message(
-                &c.servers[1].admin_pub,
-                &c.servers[1].lock_pub,
-                &c.servers[1].write_url,
-                &c.servers[1].read_url,
-                c.servers[1].locator_issued_at,
-            );
-            c.servers[1].locator_sig = admin_sk_2.sign(msg.as_bytes()).to_bytes();
-            c
-        };
+    fn test_merge_verified_locators_parallel_moves_and_rejections() {
+        let admin_sk_1 = SigningKey::from_bytes(&[1; 32]);
+        let admin_sk_2 = SigningKey::from_bytes(&[2; 32]);
+        let base = sample_manifest();
+        let anchor_id = base.anchor_id().unwrap();
 
-        assert!(base.merge_same_revision_locators(&cand_s1_newer).unwrap());
-        assert_eq!(
-            base.servers[0].write_url,
-            "https://moved-1.example/sync.php"
+        let mut cand_s1 = base.clone();
+        relocate_server(
+            &mut cand_s1.servers[0],
+            &admin_sk_1,
+            "https://s1-new.example/sync.php",
+            "https://s1-new.example/locks",
+            base.servers[0].locator_issued_at + 100,
         );
 
-        // Merging cand_s2_newer must update S2 without clobbering S1 back to its older URL!
-        assert!(base.merge_same_revision_locators(&cand_s2_newer).unwrap());
-        assert_eq!(
-            base.servers[0].write_url,
-            "https://moved-1.example/sync.php"
+        let mut cand_s2 = base.clone();
+        relocate_server(
+            &mut cand_s2.servers[1],
+            &admin_sk_2,
+            "https://s2-new.example/sync.php",
+            "https://s2-new.example/locks",
+            base.servers[1].locator_issued_at + 50,
         );
-        assert_eq!(
-            base.servers[1].write_url,
-            "https://moved-2.example/sync.php"
-        );
-
-        // Re-merging older/identical locators returns Ok(false)
-        assert!(!base.merge_same_revision_locators(&cand_s1_newer).unwrap());
-
-        // Unsigned tampered candidate fails Err
-        let mut bad = base.clone();
-        bad.servers[0].write_url = "https://attacker.tld/sync.php".into();
-        assert_eq!(
-            base.merge_same_revision_locators(&bad),
-            Err("invalid server locator_sig delegation signature")
-        );
-
-        // Identity or history (issued_at_ms / migration_chain) mismatch fails Err
-        let mut wrong_identity = base.clone();
-        wrong_identity.servers[0].nominated_by = NominatedBy::Cosigner(0);
-        assert_eq!(
-            base.merge_same_revision_locators(&wrong_identity),
-            Err("candidate manifest does not match local manifest revision history")
-        );
-        let mut wrong_issued_at = base.clone();
-        wrong_issued_at.issued_at_ms += 1_000;
-        assert_eq!(
-            base.merge_same_revision_locators(&wrong_issued_at),
-            Err("candidate manifest does not match local manifest revision history")
-        );
-    }
-
-    fn build_two_rev2_manifests_fixture() -> ([u8; 32], AnchorManifest, AnchorManifest) {
-        use crate::rotation::{
-            compute_import_union_state_hash, CommitteeSignature, ImportAck, MigrationCert,
-            MigrationProposal, ProposalInitiator,
-        };
-        let creator_mig_sk = SigningKey::from_bytes(&[230; 32]);
-        let adm1 = SigningKey::from_bytes(&[231; 32]);
-        let adm2 = SigningKey::from_bytes(&[232; 32]);
-        let adm3 = SigningKey::from_bytes(&[233; 32]);
-        let sk1 = SigningKey::from_bytes(&[234; 32]);
-        let sk2 = SigningKey::from_bytes(&[235; 32]);
-        let sk3 = SigningKey::from_bytes(&[236; 32]);
-        let mk_srv = |adm: &SigningKey, lsk: &SigningKey, u: &str, ts: u64| {
-            let admin_pub = adm.verifying_key().to_bytes();
-            let lock_pub = lsk.verifying_key().to_bytes();
-            let write_url = format!("{u}/sync.php");
-            let read_url = u.to_string();
-            let msg = crate::crypto::format_lock_delegate_message(
-                &admin_pub, &lock_pub, &write_url, &read_url, ts,
-            );
-            ServerEntry {
-                admin_pub,
-                lock_pub,
-                write_url,
-                read_url,
-                nominated_by: NominatedBy::Creator,
-                locator_issued_at: ts,
-                locator_sig: adm.sign(msg.as_bytes()).to_bytes(),
-            }
-        };
-        let s1 = mk_srv(&adm1, &sk1, "https://s1.example", 1_760_000_000);
-        let s2 = mk_srv(&adm2, &sk2, "https://s2.example", 1_760_000_000);
-        let s3 = mk_srv(&adm3, &sk3, "https://s3.example", 1_760_000_000);
-        let q = encode_quarter(2035, 4).unwrap();
-        let rev1 = AnchorManifest {
-            revision: 1,
-            threshold: 2,
-            servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: Vec::new(),
-            },
-            migration_chain: Vec::new(),
-            issued_at_ms: 1_760_000_000_000,
-            retain_until_quarter: q,
-        };
-        let anchor_id = rev1.rev1_anchor_id().unwrap();
-        let mut prop = MigrationProposal {
-            anchor_id,
-            from_rev: 1,
-            to_rev: 2,
-            new_threshold: 2,
-            new_servers: vec![s1.clone(), s2.clone(), s3.clone()],
-            retain_until_quarter: q,
-            proposed_at: 1_760_100_000,
-            initiator: ProposalInitiator::Creator,
-            proposer_sig: [0; 64],
-            cosigner_cosigs: Vec::new(),
-        };
-        prop.proposer_sig = creator_mig_sk.sign(&prop.core_digest().unwrap()).to_bytes();
-        let p_hash = prop.core_digest().unwrap();
-        let imported_hash = compute_import_union_state_hash(
-            &anchor_id,
-            2,
-            None,
-            &std::collections::BTreeMap::new(),
-        )
-        .unwrap();
-        let import_acks: Vec<ImportAck> = [&sk1, &sk2, &sk3]
-            .iter()
-            .map(|sk| {
-                let mut a = ImportAck {
-                    anchor_id,
-                    proposal_hash: p_hash,
-                    to_rev: 2,
-                    imported_state_hash: imported_hash,
-                    retain_until_quarter: q,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    acked_at: 1_760_100_005,
-                    sig: [0; 64],
-                };
-                a.sig = sk.sign(&a.digest()).to_bytes();
-                a
-            })
-            .collect();
-        let cd = MigrationCert::commit_digest(&anchor_id, &p_hash, 2, &imported_hash);
-        let mk_cs = |sk: &SigningKey, at: u64| CommitteeSignature {
-            lock_pub: sk.verifying_key().to_bytes(),
-            committed_at: at,
-            sig: sk.sign(&cd).to_bytes(),
-        };
-        let cert_alice = MigrationCert {
-            anchor_id,
-            genesis_manifest: Some(Box::new(rev1)),
-            proposal: prop,
-            imported_state_hash: imported_hash,
-            import_acks,
-            commit_sigs: vec![mk_cs(&sk1, 1_760_100_010), mk_cs(&sk2, 1_760_100_011)],
-        };
-        let mut cert_bob = cert_alice.clone();
-        cert_bob.commit_sigs = vec![mk_cs(&sk2, 1_760_100_020), mk_cs(&sk3, 1_760_100_021)];
-        let alice_rev2 = AnchorManifest {
-            revision: 2,
-            threshold: 2,
-            servers: vec![s1.clone(), s2, s3.clone()],
-            authority: AnchorAuthority {
-                creator_mig_pub: creator_mig_sk.verifying_key().to_bytes(),
-                cosigner_mig_pubs: Vec::new(),
-            },
-            migration_chain: vec![cert_alice],
-            issued_at_ms: 1_760_100_000_000,
-            retain_until_quarter: q,
-        };
-        let s2_moved = mk_srv(&adm2, &sk2, "https://s2-bob-moved.example", 1_760_100_500);
-        let bob_rev2 = AnchorManifest {
-            revision: 2,
-            threshold: 2,
-            servers: vec![s1, s2_moved, s3],
-            authority: alice_rev2.authority.clone(),
-            migration_chain: vec![cert_bob],
-            issued_at_ms: 1_760_100_000_000,
-            retain_until_quarter: q,
-        };
-        (anchor_id, alice_rev2, bob_rev2)
-    }
-
-    fn sign_rev2_migration_cert(
-        rev1: &AnchorManifest,
-        proposer_sk: &SigningKey,
-        lock_sks: &[&SigningKey; 3],
-        imported_state_hash: [u8; 32],
-        proposed_at: u64,
-        initiator: crate::rotation::ProposalInitiator,
-        commit_sk_indices: [usize; 2],
-    ) -> crate::rotation::MigrationCert {
-        use crate::rotation::{CommitteeSignature, ImportAck, MigrationCert, MigrationProposal};
-        let anchor_id = if rev1.revision == 1 {
-            rev1.rev1_anchor_id().unwrap()
-        } else {
-            rev1.migration_chain[0].anchor_id
-        };
-        let new_servers = rev1.servers.clone();
-        let mut prop = MigrationProposal {
-            anchor_id,
-            from_rev: rev1.revision,
-            to_rev: rev1.revision + 1,
-            new_threshold: rev1.threshold,
-            new_servers,
-            retain_until_quarter: rev1.retain_until_quarter,
-            proposed_at,
-            initiator,
-            proposer_sig: [0; 64],
-            cosigner_cosigs: Vec::new(),
-        };
-        prop.proposer_sig = proposer_sk.sign(&prop.core_digest().unwrap()).to_bytes();
-        let p_hash = prop.core_digest().unwrap();
-        let import_acks: Vec<ImportAck> = lock_sks
-            .iter()
-            .map(|sk| {
-                let mut a = ImportAck {
-                    anchor_id,
-                    proposal_hash: p_hash,
-                    to_rev: prop.to_rev,
-                    imported_state_hash,
-                    retain_until_quarter: rev1.retain_until_quarter,
-                    lock_pub: sk.verifying_key().to_bytes(),
-                    acked_at: proposed_at + 5,
-                    sig: [0; 64],
-                };
-                a.sig = sk.sign(&a.digest()).to_bytes();
-                a
-            })
-            .collect();
-        let cd =
-            MigrationCert::commit_digest(&anchor_id, &p_hash, prop.to_rev, &imported_state_hash);
-        let commit_sigs = commit_sk_indices
-            .iter()
-            .enumerate()
-            .map(|(offset, &idx)| CommitteeSignature {
-                lock_pub: lock_sks[idx].verifying_key().to_bytes(),
-                committed_at: proposed_at + 10 + offset as u64,
-                sig: lock_sks[idx].sign(&cd).to_bytes(),
-            })
-            .collect();
-        MigrationCert {
-            anchor_id,
-            genesis_manifest: if rev1.revision == 1 {
-                Some(Box::new(rev1.clone()))
-            } else {
-                None
-            },
-            proposal: prop,
-            imported_state_hash,
-            import_acks,
-            commit_sigs,
-        }
-    }
-
-    #[test]
-    fn test_merge_same_revision_locators_accepts_distinct_commit_sigs_and_divergent_history() {
-        let (anchor_id, alice_rev2, bob_rev2) = build_two_rev2_manifests_fixture();
-        // Verify bidirectional merge via merge_verified_pair with fresh unmerged manifests
-        let creator_mig_sk = SigningKey::from_bytes(&[230; 32]);
-        let adm1 = SigningKey::from_bytes(&[231; 32]);
-        let sk1 = SigningKey::from_bytes(&[234; 32]);
-        let mut alice_newer = alice_rev2.clone();
-        let msg1 = crate::crypto::format_lock_delegate_message(
-            &adm1.verifying_key().to_bytes(),
-            &sk1.verifying_key().to_bytes(),
-            "https://s1-alice-moved.example/sync.php",
-            "https://s1-alice-moved.example",
-            1_760_100_600,
-        );
-        alice_newer.servers[0].write_url = "https://s1-alice-moved.example/sync.php".into();
-        alice_newer.servers[0].read_url = "https://s1-alice-moved.example".into();
-        alice_newer.servers[0].locator_issued_at = 1_760_100_600;
-        alice_newer.servers[0].locator_sig = adm1.sign(msg1.as_bytes()).to_bytes();
 
         let merged =
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_newer), Some(&bob_rev2))
+            AnchorManifest::merge_verified_locators(&anchor_id, Some(&cand_s1), Some(&cand_s2))
                 .unwrap()
                 .unwrap();
         assert_eq!(
             merged.servers[0].write_url,
-            "https://s1-alice-moved.example/sync.php"
+            "https://s1-new.example/sync.php"
         );
         assert_eq!(
             merged.servers[1].write_url,
-            "https://s2-bob-moved.example/sync.php"
+            "https://s2-new.example/sync.php"
         );
+        assert_eq!(merged.anchor_id().unwrap(), anchor_id);
 
-        // Validly-signed divergent migration history (different imported_state_hash) -> same_migration_history == Ok(false)
-        let genesis = alice_rev2.migration_chain[0]
-            .genesis_manifest
-            .as_deref()
-            .unwrap();
-        let sk2 = SigningKey::from_bytes(&[235; 32]);
-        let sk3 = SigningKey::from_bytes(&[236; 32]);
-        let cert_div = sign_rev2_migration_cert(
-            genesis,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            [0xAB; 32],
-            1_760_100_000,
-            crate::rotation::ProposalInitiator::Creator,
-            [0, 1],
-        );
-        let (divergent_rev2, _) = cert_div.verify_step(&anchor_id, genesis).unwrap();
-        assert!(!alice_rev2.same_migration_history(&divergent_rev2).unwrap());
-        assert!(genesis.same_migration_history(genesis).unwrap());
+        // Stale candidate produces no change
+        let mut copy = merged.clone();
+        assert!(!copy.merge_locators(&base).unwrap());
+        assert_eq!(copy, merged);
+
+        // Forged signature rejected
+        let mut forged = base.clone();
+        forged.servers[0].locator_issued_at += 200;
+        forged.servers[0].write_url = "https://forged.example/sync.php".into();
         assert_eq!(
-            AnchorManifest::merge_verified_pair(
-                &anchor_id,
-                Some(&alice_rev2),
-                Some(&divergent_rev2)
-            ),
-            Err("conflicting AnchorManifest migration_chain fork")
+            AnchorManifest::merge_verified_locators(&anchor_id, Some(&base), Some(&forged)),
+            Err("invalid server locator_sig delegation signature")
         );
+
+        // Mismatched anchor_id rejected
+        let mut other = base.clone();
+        other.issued_at_ms += 1;
         assert_eq!(
-            alice_rev2
-                .clone()
-                .merge_same_revision_locators_verified(&divergent_rev2),
-            Err("candidate manifest does not match local manifest revision history")
-        );
-
-        // Divergent proposal digest with IDENTICAL anchor_id & imported_state_hash -> Ok(false)
-        let cert_div_prop = sign_rev2_migration_cert(
-            genesis,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            alice_rev2.migration_chain[0].imported_state_hash,
-            1_760_100_005,
-            crate::rotation::ProposalInitiator::Creator,
-            [0, 1],
-        );
-        let (div_prop_rev2, _) = cert_div_prop.verify_step(&anchor_id, genesis).unwrap();
-        assert!(!alice_rev2.same_migration_history(&div_prop_rev2).unwrap());
-
-        // Differing genesis_manifest.rev1_anchor_id() with matching cert fields -> Ok(false)
-        let mut div_gen_rev2 = alice_rev2.clone();
-        div_gen_rev2.migration_chain[0]
-            .genesis_manifest
-            .as_deref_mut()
-            .unwrap()
-            .issued_at_ms += 1_000;
-        assert!(!alice_rev2.same_migration_history(&div_gen_rev2).unwrap());
-
-        // Tampered proposal without valid signature fails proposer_sig validation
-        let mut wrong_sig = bob_rev2;
-        wrong_sig.migration_chain[0].proposal.proposed_at += 10;
-        assert_eq!(
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&wrong_sig)),
-            Err("invalid creator proposer_sig")
+            AnchorManifest::merge_verified_locators(&anchor_id, Some(&base), Some(&other)),
+            Err("manifest anchor_id mismatch")
         );
     }
 
     #[test]
-    fn test_merge_verified_pair_supports_rev3_chains_and_higher_revision() {
-        let (anchor_id, alice_rev2, _) = build_two_rev2_manifests_fixture();
-        assert!(AnchorManifest::merge_verified_pair(&anchor_id, None, None)
-            .unwrap()
-            .is_none());
-        let single = AnchorManifest::merge_verified_pair(&anchor_id, None, Some(&alice_rev2))
-            .unwrap()
-            .unwrap();
-        assert_eq!(single.revision, 2);
-
-        let creator_mig_sk = SigningKey::from_bytes(&[230; 32]);
-        let adm3 = SigningKey::from_bytes(&[233; 32]);
-        let sk1 = SigningKey::from_bytes(&[234; 32]);
-        let sk2 = SigningKey::from_bytes(&[235; 32]);
-        let sk3 = SigningKey::from_bytes(&[236; 32]);
-        let cert23_alice = sign_rev2_migration_cert(
-            &alice_rev2,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            [0x33; 32],
-            1_760_400_000,
-            crate::rotation::ProposalInitiator::Creator,
-            [0, 1],
-        );
-        let (alice_rev3, _) = cert23_alice.verify_step(&anchor_id, &alice_rev2).unwrap();
-
-        let cert23_bob = sign_rev2_migration_cert(
-            &alice_rev2,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            [0x33; 32],
-            1_760_400_000,
-            crate::rotation::ProposalInitiator::Creator,
-            [1, 2],
-        );
-        let (mut bob_rev3, _) = cert23_bob.verify_step(&anchor_id, &alice_rev2).unwrap();
-        let msg3 = crate::crypto::format_lock_delegate_message(
-            &adm3.verifying_key().to_bytes(),
-            &sk3.verifying_key().to_bytes(),
-            "https://s3-rev3.example/sync.php",
-            "https://s3-rev3.example",
-            1_760_400_500,
-        );
-        bob_rev3.servers[2].write_url = "https://s3-rev3.example/sync.php".into();
-        bob_rev3.servers[2].read_url = "https://s3-rev3.example".into();
-        bob_rev3.servers[2].locator_issued_at = 1_760_400_500;
-        bob_rev3.servers[2].locator_sig = adm3.sign(msg3.as_bytes()).to_bytes();
-
-        let merged_rev3 =
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev3), Some(&bob_rev3))
-                .unwrap()
-                .unwrap();
-        assert_eq!(merged_rev3.revision, 3);
-        assert_eq!(
-            merged_rev3.servers[2].write_url,
-            "https://s3-rev3.example/sync.php"
-        );
-        let higher =
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&alice_rev3))
-                .unwrap()
-                .unwrap();
-        assert_eq!(higher.revision, 3);
-
-        // Forked Rev 3' (extending a divergent Rev 2' with different imported_state_hash) MUST be rejected
-        // against alice_rev2 in both directions (no silent overwrite of finalized Rev 2 history).
-        let genesis = alice_rev2.migration_chain[0]
-            .genesis_manifest
-            .as_deref()
-            .unwrap();
-        let cert12_fork = sign_rev2_migration_cert(
-            genesis,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            [0xDD; 32],
-            1_760_200_000,
-            crate::rotation::ProposalInitiator::Creator,
-            [0, 1],
-        );
-        let (fork_rev2, _) = cert12_fork.verify_step(&anchor_id, genesis).unwrap();
-        let cert23_fork = sign_rev2_migration_cert(
-            &fork_rev2,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            [0xEE; 32],
-            1_760_450_000,
-            crate::rotation::ProposalInitiator::Creator,
-            [0, 1],
-        );
-        let (fork_rev3, _) = cert23_fork.verify_step(&anchor_id, &fork_rev2).unwrap();
-        assert_eq!(
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&fork_rev3)),
-            Err("conflicting AnchorManifest migration_chain fork")
-        );
-        assert_eq!(
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&fork_rev3), Some(&alice_rev2)),
-            Err("conflicting AnchorManifest migration_chain fork")
-        );
-    }
-
-    #[test]
-    fn test_latest_creator_activity_secs_tracks_creator_certs_and_ignores_cosigner_takeover() {
-        use crate::rotation::ProposalInitiator;
-        let (_anchor_id, alice_rev2, _) = build_two_rev2_manifests_fixture();
-        assert_eq!(
-            alice_rev2.latest_creator_activity_secs().unwrap(),
-            1_760_100_000
-        );
-
-        let mut genesis_with_cosigner = alice_rev2.migration_chain[0]
-            .genesis_manifest
-            .as_deref()
-            .unwrap()
-            .clone();
-        let cosigner_mig_sk = SigningKey::from_bytes(&[239; 32]);
-        genesis_with_cosigner
-            .authority
-            .cosigner_mig_pubs
-            .push(cosigner_mig_sk.verifying_key().to_bytes());
-        genesis_with_cosigner.servers[2].nominated_by = NominatedBy::Cosigner(0);
-        let sk1 = SigningKey::from_bytes(&[234; 32]);
-        let sk2 = SigningKey::from_bytes(&[235; 32]);
-        let sk3 = SigningKey::from_bytes(&[236; 32]);
-        let anchor = genesis_with_cosigner.rev1_anchor_id().unwrap();
-        assert_eq!(
-            genesis_with_cosigner
-                .latest_creator_activity_secs()
-                .unwrap(),
-            1_760_000_000
-        );
-        let cosig_cert = sign_rev2_migration_cert(
-            &genesis_with_cosigner,
-            &cosigner_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            [0x44; 32],
-            1_760_200_000,
-            ProposalInitiator::Cosigner { cosigner_index: 0 },
-            [0, 1],
-        );
-        let (mut cosig_rev2, _) = cosig_cert
-            .verify_step(&anchor, &genesis_with_cosigner)
-            .unwrap();
-        assert_eq!(
-            cosig_rev2.latest_creator_activity_secs().unwrap(),
-            1_760_000_000
-        );
-
-        // Malformed Rev-1 carrying non-empty migration_chain must be rejected
-        let mut bad_rev1 = genesis_with_cosigner;
-        bad_rev1.migration_chain.push(cosig_cert);
-        assert_eq!(
-            bad_rev1.latest_creator_activity_secs(),
-            Err("revision 1 manifest must have empty migration_chain")
-        );
-        cosig_rev2.issued_at_ms += 1;
-        assert_eq!(
-            cosig_rev2.latest_creator_activity_secs(),
-            Err("manifest header fields do not match end of verified migration_chain")
-        );
-    }
-
-    #[test]
-    fn test_genesis_ticket_sign_and_verify() {
-        let lock_sk = SigningKey::from_bytes(&[77; 32]);
-        let lock_pub = lock_sk.verifying_key().to_bytes();
+    fn test_genesis_ticket_verification_and_bound_root_slot() {
+        let sk = SigningKey::from_bytes(&[42; 32]);
+        let lock_pub = sk.verifying_key().to_bytes();
         let mut ticket = GenesisTicket {
-            anchor_id: [0x42; 32],
+            anchor_id: [0x11; 32],
             retain_until_quarter: encode_quarter(2031, 2).unwrap(),
             issued_at: 1_794_916_800,
             lock_pub,
-            bound_root_slot: None,
-            sig: [0; 64],
+            bound_root_slot: Some([0x22; 32]),
+            sig: [0u8; 64],
         };
-        ticket.sig = lock_sk.sign(&ticket.digest()).to_bytes();
+        ticket.sig = sk.sign(&ticket.digest()).to_bytes();
         assert!(ticket.verify());
 
-        let mut forged = ticket.clone();
-        forged.retain_until_quarter += 1;
-        assert!(!forged.verify());
+        let mut tampered_slot = ticket.clone();
+        tampered_slot.bound_root_slot = Some([0x23; 32]);
+        assert!(!tampered_slot.verify());
 
-        let mut bound_forged = ticket.clone();
-        bound_forged.bound_root_slot = Some([0x11; 32]);
-        assert!(!bound_forged.verify());
-
-        let json = serde_json::to_string(&ticket).unwrap();
-        let decoded: GenesisTicket = serde_json::from_str(&json).unwrap();
-        assert!(decoded.verify());
-
-        // Bound ticket roundtrip and tampering checks
-        let mut bound_ticket = GenesisTicket {
-            anchor_id: [0x42; 32],
-            retain_until_quarter: encode_quarter(2031, 2).unwrap(),
-            issued_at: 1_794_916_800,
-            lock_pub,
-            bound_root_slot: Some([0x99; 32]),
-            sig: [0; 64],
-        };
-        bound_ticket.sig = lock_sk.sign(&bound_ticket.digest()).to_bytes();
-        assert!(bound_ticket.verify());
-
-        let mut stripped = bound_ticket.clone();
-        stripped.bound_root_slot = None;
-        assert!(!stripped.verify());
-
-        let mut swapped = bound_ticket.clone();
-        swapped.bound_root_slot = Some([0x98; 32]);
-        assert!(!swapped.verify());
-
-        let mut zero_bound = bound_ticket.clone();
-        zero_bound.bound_root_slot = Some([0u8; 32]);
-        zero_bound.sig = lock_sk.sign(&zero_bound.digest()).to_bytes();
-        assert!(!zero_bound.verify());
-
-        let bound_json = serde_json::to_string(&bound_ticket).unwrap();
-        let bound_decoded: GenesisTicket = serde_json::from_str(&bound_json).unwrap();
-        assert_eq!(bound_decoded.bound_root_slot, Some([0x99; 32]));
-        assert!(bound_decoded.verify());
-    }
-
-    #[test]
-    fn test_shares_chain_prefix_distinguishes_distinct_rev1_manifests() {
-        let m1 = sample_manifest();
-        let mut m2 = sample_manifest();
-        m2.authority.creator_mig_pub = SigningKey::from_bytes(&[205; 32])
-            .verifying_key()
-            .to_bytes();
-
-        assert_eq!(m1.shares_chain_prefix(&m1), Ok(true));
-        assert_eq!(m1.shares_chain_prefix(&m2), Ok(false));
-    }
-
-    #[test]
-    fn test_shares_chain_prefix_distinguishes_rev1_and_unrelated_rev2() {
-        let (_aid_a, rev2_a, _) = build_two_rev2_manifests_fixture();
-        let rev1_a = rev2_a.previous_manifest().unwrap();
-        let rev1_b = sample_manifest();
-
-        assert_eq!(rev1_b.shares_chain_prefix(&rev2_a), Ok(false));
-        assert_eq!(rev2_a.shares_chain_prefix(&rev1_b), Ok(false));
-        assert_eq!(rev1_a.shares_chain_prefix(&rev2_a), Ok(true));
-        assert_eq!(rev2_a.shares_chain_prefix(&rev1_a), Ok(true));
-    }
-
-    #[test]
-    fn test_servers_for_revision_returns_verified_servers_and_rejects_invalid_revs() {
-        let m1 = sample_manifest();
-        assert_eq!(m1.servers_for_revision(1).unwrap().len(), m1.servers.len());
-        assert_eq!(
-            m1.servers_for_revision(0),
-            Err("manifest_revision out of range")
-        );
-        assert_eq!(
-            m1.servers_for_revision(2),
-            Err("manifest_revision out of range")
-        );
-    }
-
-    #[test]
-    fn b_18_merge_verified_pair_preserves_newer_locator_across_revisions() {
-        let (_aid, mut rev2, _) = build_two_rev2_manifests_fixture();
-        let aid = rev2.effective_anchor_id().unwrap();
-        let mut rev1 = rev2.previous_manifest().unwrap();
-
-        // Surviving server #0 relocated later during Rev 1 with a newer signed locator_issued_at
-        let adm1 = SigningKey::from_bytes(&[231; 32]);
-        let sk1 = SigningKey::from_bytes(&[234; 32]);
-        let new_ts = rev2.servers[0].locator_issued_at + 10_000;
-        let new_write = "https://migrated-s1.example/sync.php".to_string();
-        let new_read = "https://migrated-s1.example".to_string();
-        let msg = crate::crypto::format_lock_delegate_message(
-            &adm1.verifying_key().to_bytes(),
-            &sk1.verifying_key().to_bytes(),
-            &new_write,
-            &new_read,
-            new_ts,
-        );
-        rev1.servers[0].write_url = new_write.clone();
-        rev1.servers[0].read_url = new_read.clone();
-        rev1.servers[0].locator_issued_at = new_ts;
-        rev1.servers[0].locator_sig = adm1.sign(msg.as_bytes()).to_bytes();
-
-        let merged_ab = AnchorManifest::merge_verified_pair(&aid, Some(&rev1), Some(&rev2))
-            .unwrap()
-            .unwrap();
-        assert_eq!(merged_ab.revision, 2);
-        assert_eq!(
-            merged_ab.servers[0].write_url, new_write,
-            "#18: merge_verified_pair(rev1, rev2) must preserve newer signed locator across revision jump"
-        );
-        assert_eq!(merged_ab.servers[0].locator_issued_at, new_ts);
-
-        let merged_ba = AnchorManifest::merge_verified_pair(&aid, Some(&rev2), Some(&rev1))
-            .unwrap()
-            .unwrap();
-        assert_eq!(merged_ba.servers[0].write_url, new_write);
-        assert!(merged_ba.validate().is_ok());
-
-        // Symmetric: Rev 2 has newer locator -> Rev 2 wins even when merged with older Rev 1
-        let older_ts = rev1.servers[1].locator_issued_at;
-        let rev2_newer_ts = rev2.servers[1].locator_issued_at + 20_000;
-        let adm2 = SigningKey::from_bytes(&[232; 32]);
-        let sk2 = SigningKey::from_bytes(&[235; 32]);
-        let msg2 = crate::crypto::format_lock_delegate_message(
-            &adm2.verifying_key().to_bytes(),
-            &sk2.verifying_key().to_bytes(),
-            "https://rev2-s2.example/sync.php",
-            "https://rev2-s2.example",
-            rev2_newer_ts,
-        );
-        rev2.servers[1].write_url = "https://rev2-s2.example/sync.php".to_string();
-        rev2.servers[1].read_url = "https://rev2-s2.example".to_string();
-        rev2.servers[1].locator_issued_at = rev2_newer_ts;
-        rev2.servers[1].locator_sig = adm2.sign(msg2.as_bytes()).to_bytes();
-
-        let merged_keep = AnchorManifest::merge_verified_pair(&aid, Some(&rev1), Some(&rev2))
-            .unwrap()
-            .unwrap();
-        assert_eq!(merged_keep.servers[1].locator_issued_at, rev2_newer_ts);
-        assert_ne!(merged_keep.servers[1].locator_issued_at, older_ts);
-    }
-
-    #[test]
-    fn w6_04_merge_verified_pair_unions_commit_sigs_symmetrically_same_revision() {
-        let (anchor_id, alice_rev2, bob_rev2) = build_two_rev2_manifests_fixture();
-        // Pre-condition: alice has [s1, s2], bob has [s2, s3] -> neither alone has all 3
-        assert_eq!(alice_rev2.migration_chain[0].commit_sigs.len(), 2);
-        assert_eq!(bob_rev2.migration_chain[0].commit_sigs.len(), 2);
-
-        let sk1_pub = SigningKey::from_bytes(&[234; 32])
-            .verifying_key()
-            .to_bytes();
-        let sk2_pub = SigningKey::from_bytes(&[235; 32])
-            .verifying_key()
-            .to_bytes();
-        let sk3_pub = SigningKey::from_bytes(&[236; 32])
-            .verifying_key()
-            .to_bytes();
-
-        let ab =
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&bob_rev2))
-                .unwrap()
-                .unwrap();
-        let ba =
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&bob_rev2), Some(&alice_rev2))
-                .unwrap()
-                .unwrap();
-
-        for merged in [&ab, &ba] {
-            let pubs: std::collections::HashSet<[u8; 32]> = merged.migration_chain[0]
-                .commit_sigs
-                .iter()
-                .map(|cs| cs.lock_pub)
-                .collect();
-            assert_eq!(
-                pubs.len(),
-                3,
-                "merged commit_sigs must cover all 3 unique signers"
-            );
-            assert_eq!(merged.migration_chain[0].commit_sigs.len(), 3);
-            assert!(pubs.contains(&sk1_pub));
-            assert!(pubs.contains(&sk2_pub));
-            assert!(pubs.contains(&sk3_pub));
-            assert!(merged.validate().is_ok());
-        }
-    }
-
-    #[test]
-    fn w6_04_merge_verified_pair_unions_commit_sigs_across_revisions() {
-        let (anchor_id, alice_rev2, bob_rev2) = build_two_rev2_manifests_fixture();
-        let full_rev2 =
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&bob_rev2))
-                .unwrap()
-                .unwrap();
-        assert_eq!(full_rev2.migration_chain[0].commit_sigs.len(), 3);
-
-        let creator_mig_sk = SigningKey::from_bytes(&[230; 32]);
-        let sk1 = SigningKey::from_bytes(&[234; 32]);
-        let sk2 = SigningKey::from_bytes(&[235; 32]);
-        let sk3 = SigningKey::from_bytes(&[236; 32]);
-        let cert23 = sign_rev2_migration_cert(
-            &alice_rev2,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            [0x55; 32],
-            1_760_400_000,
-            crate::rotation::ProposalInitiator::Creator,
-            [0, 1],
-        );
-        let (stripped_rev3, _) = cert23.verify_step(&anchor_id, &alice_rev2).unwrap();
-        assert_eq!(stripped_rev3.migration_chain[0].commit_sigs.len(), 2);
-
-        let forward =
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&full_rev2), Some(&stripped_rev3))
-                .unwrap()
-                .unwrap();
-        let reverse =
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&stripped_rev3), Some(&full_rev2))
-                .unwrap()
-                .unwrap();
-
-        for m in [&forward, &reverse] {
-            assert_eq!(m.revision, 3);
-            assert_eq!(
-                m.migration_chain[0].commit_sigs.len(),
-                3,
-                "Rev 2->3 merge must union historical step-0 commit_sigs in both argument orders"
-            );
-            assert!(m.validate().is_ok());
-        }
-    }
-
-    #[test]
-    fn w6_04_merge_same_revision_idempotent_and_rejects_tampered_commit_sig() {
-        let (anchor_id, alice_rev2, mut bob_rev2) = build_two_rev2_manifests_fixture();
-        let mut copy = alice_rev2.clone();
-        let changed = copy.merge_same_revision_locators(&alice_rev2).unwrap();
-        assert!(!changed);
-        assert_eq!(copy, alice_rev2);
-
-        bob_rev2.migration_chain[0].commit_sigs[1].sig[0] ^= 0xff;
-        assert_eq!(
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&alice_rev2), Some(&bob_rev2)),
-            Err("invalid commit_sig signature")
-        );
-    }
-
-    #[test]
-    fn w8_09_merge_verified_pair_unions_cosigner_cosigs_idempotently() {
-        use crate::rotation::{CosignerCosig, ProposalInitiator};
-        let (_aid, base_rev2, _) = build_two_rev2_manifests_fixture();
-        let mut genesis = base_rev2.migration_chain[0]
-            .genesis_manifest
-            .as_deref()
-            .unwrap()
-            .clone();
-        let creator_mig_sk = SigningKey::from_bytes(&[230; 32]);
-        let cos0_sk = SigningKey::from_bytes(&[238; 32]);
-        let cos1_sk = SigningKey::from_bytes(&[239; 32]);
-        genesis.authority.cosigner_mig_pubs = vec![
-            cos0_sk.verifying_key().to_bytes(),
-            cos1_sk.verifying_key().to_bytes(),
-        ];
-        genesis.servers[1].nominated_by = NominatedBy::Cosigner(0);
-        genesis.servers[2].nominated_by = NominatedBy::Cosigner(1);
-        let anchor_id = genesis.rev1_anchor_id().unwrap();
-        let sk1 = SigningKey::from_bytes(&[234; 32]);
-        let sk2 = SigningKey::from_bytes(&[235; 32]);
-        let sk3 = SigningKey::from_bytes(&[236; 32]);
-
-        let mut cert_full = sign_rev2_migration_cert(
-            &genesis,
-            &creator_mig_sk,
-            &[&sk1, &sk2, &sk3],
-            [0x45; 32],
-            1_760_150_000,
-            ProposalInitiator::Creator,
-            [0, 1],
-        );
-        let digest = cert_full.proposal.core_digest().unwrap();
-        cert_full.proposal.cosigner_cosigs = vec![
-            CosignerCosig {
-                cosigner_index: 0,
-                sig: cos0_sk.sign(&digest).to_bytes(),
-            },
-            CosignerCosig {
-                cosigner_index: 1,
-                sig: cos1_sk.sign(&digest).to_bytes(),
-            },
-        ];
-        let mut cert_stripped = cert_full.clone();
-        cert_stripped.proposal.cosigner_cosigs.truncate(1);
-
-        let (rev2_full, _) = cert_full.verify_step(&anchor_id, &genesis).unwrap();
-        let (rev2_stripped, _) = cert_stripped.verify_step(&anchor_id, &genesis).unwrap();
-        assert_eq!(
-            rev2_stripped.migration_chain[0]
-                .proposal
-                .cosigner_cosigs
-                .len(),
-            1
-        );
-
-        for (lhs, rhs) in [(&rev2_stripped, &rev2_full), (&rev2_full, &rev2_stripped)] {
-            let merged = AnchorManifest::merge_verified_pair(&anchor_id, Some(lhs), Some(rhs))
-                .unwrap()
-                .unwrap();
-            let indices: std::collections::BTreeSet<u8> = merged.migration_chain[0]
-                .proposal
-                .cosigner_cosigs
-                .iter()
-                .map(|c| c.cosigner_index)
-                .collect();
-            assert_eq!(indices, std::collections::BTreeSet::from([0u8, 1u8]));
-            assert!(merged.validate().is_ok());
-        }
-
-        // Idempotency: re-merging same cosigs in reversed order yields changed == false
-        let mut copy = rev2_full.clone();
-        let mut rev_order = rev2_full.clone();
-        rev_order.migration_chain[0]
-            .proposal
-            .cosigner_cosigs
-            .reverse();
-        assert!(!copy.merge_same_revision_locators(&rev_order).unwrap());
-
-        // Tampered cosigner_cosig is still rejected before merge
-        let mut tampered = rev2_full.clone();
-        tampered.migration_chain[0].proposal.cosigner_cosigs[1].sig[0] ^= 0xff;
-        assert_eq!(
-            AnchorManifest::merge_verified_pair(&anchor_id, Some(&rev2_stripped), Some(&tampered)),
-            Err("invalid cosigner cosig")
-        );
+        let mut zero_slot = ticket.clone();
+        zero_slot.bound_root_slot = Some([0u8; 32]);
+        zero_slot.sig = sk.sign(&zero_slot.digest()).to_bytes();
+        assert!(!zero_slot.verify());
     }
 }
