@@ -543,6 +543,49 @@ mod tests {
     }
 
     #[test]
+    fn test_same_identity_detects_every_single_field_mutation() {
+        let base = sample_manifest();
+        let s1 = base.servers[0].clone();
+        assert!(s1.same_identity(&s1));
+
+        // ServerEntry::same_identity must reject differing admin_pub OR differing lock_pub independently.
+        let mut diff_admin = s1.clone();
+        diff_admin.admin_pub[0] ^= 0x01;
+        assert!(!s1.same_identity(&diff_admin));
+
+        let mut diff_lock = s1.clone();
+        diff_lock.lock_pub[0] ^= 0x01;
+        assert!(!s1.same_identity(&diff_lock));
+
+        assert!(base.same_identity(&base));
+
+        // Each identity field mutation independently flips AnchorManifest::same_identity to false.
+        let mut diff_threshold = base.clone();
+        diff_threshold.threshold = 1;
+        assert!(!base.same_identity(&diff_threshold));
+
+        let mut diff_creator = base.clone();
+        diff_creator.creator_root_pub[0] ^= 0x01;
+        assert!(!base.same_identity(&diff_creator));
+
+        let mut diff_issued = base.clone();
+        diff_issued.issued_at_ms += 1;
+        assert!(!base.same_identity(&diff_issued));
+
+        let mut diff_retain = base.clone();
+        diff_retain.retain_until_quarter += 1;
+        assert!(!base.same_identity(&diff_retain));
+
+        let mut diff_len = base.clone();
+        diff_len.servers.pop();
+        assert!(!base.same_identity(&diff_len));
+
+        let mut diff_server = base.clone();
+        diff_server.servers[1].lock_pub[0] ^= 0x01;
+        assert!(!base.same_identity(&diff_server));
+    }
+
+    #[test]
     fn test_genesis_ticket_verification_and_bound_root_slot() {
         let sk = SigningKey::from_bytes(&[42; 32]);
         let lock_pub = sk.verifying_key().to_bytes();
