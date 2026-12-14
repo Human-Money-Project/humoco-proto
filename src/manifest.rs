@@ -1,8 +1,15 @@
-//! Static, pubkey-pinned anchor manifest, server entries, and offline genesis tickets (`SPEC.md` §6.3, §6.5).
+//! Static, pubkey-pinned single-server (`N = 1`) anchor manifest, server entry, and offline genesis tickets (`SPEC.md` §6.3, §6.5).
+//!
+//! Phase 1 (`humoco-sync`) intentionally uses strictly `N = 1` (one fixed, pubkey-pinned
+//! cooperative server per voucher for groups/regions — no custody, no zero-trust blockchain BFT).
+//! Short outages degrade cleanly to Offline-Yellow; server dishonesty is cryptographically exposed
+//! via `EquivocationProof` (and double-spenders via Layer-1 SST V5). Multi-operator fault-tolerant /
+//! federated cells belong strictly in Phase 2 (`human-money-node` / HMNN v2, `ADR-001`). Do NOT
+//! re-introduce multi-server committees, quorum thresholds, or BFT folding here.
 
 use crate::crypto::{verify_ed25519_strict, ANCHOR_MANIFEST_DOMAIN, GENESIS_TICKET_DOMAIN};
 use crate::retention::decode_quarter;
-use crate::types::{serde_hex_32, serde_hex_64, serde_hex_opt_32, LockCommittee, LockPubKey};
+use crate::types::{serde_hex_32, serde_hex_64, serde_hex_opt_32, LockPubKey};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,21 +85,23 @@ impl ServerEntry {
     }
 }
 
-/// Static, voucher-pinned Sync Lock committee manifest (`SPEC.md` §6.3).
+/// Static, voucher-pinned single-server (`N = 1`) Sync Lock manifest (`SPEC.md` §6.3).
 ///
-/// Supports both single highly-available regional servers (`N = 1, Q = 1`) and static
-/// multi-server committees (`N = 2..=5, 2 * Q > N`). Server domain relocations preserve the
-/// immutable `anchor_id` via signed `HUMOCO-LOCK-DELEGATE-V1` locator updates.
+/// Phase 1 (`humoco-sync`) intentionally uses strictly `N = 1` (one fixed, pubkey-pinned
+/// cooperative server per voucher for groups/regions — no custody, no zero-trust blockchain BFT).
+/// Short outages degrade cleanly to Offline-Yellow; server dishonesty is cryptographically exposed
+/// via `EquivocationProof` (and double-spenders via Layer-1 SST V5). Multi-operator fault-tolerant /
+/// federated cells belong strictly in Phase 2 (`human-money-node` / HMNN v2, `ADR-001`).
+/// Server domain relocations preserve the immutable `anchor_id` via signed `HUMOCO-LOCK-DELEGATE-V1`
+/// locator updates (`admin_pub` stays pinned inside `anchor_id`).
 ///
-/// **Architectural Invariant (ADR-001):** Intentionally models only Sync-Lock committees (`1..=5`
-/// HTTPS servers) with NO `backend_type` or `version` field. Alternative L2 backends (such as a
+/// **Architectural Invariant (ADR-001):** Intentionally models only a single Sync-Lock HTTPS
+/// server (`N = 1`) with NO `backend_type` or `version` field. Alternative L2 backends (such as a
 /// future HMNN mesh) branch above the manifest via distinct domain tags on `Voucher.layer2_anchor`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorManifest {
-    /// Quorum threshold `Q` (`1 <= Q <= N`, `2 * Q > N`).
-    pub threshold: u8,
-    /// Immutable Sync Lock committee servers (`1 <= N <= 5`).
-    pub servers: Vec<ServerEntry>,
+    /// Immutable Sync Lock server pinned for this voucher (`N = 1`).
+    pub server: ServerEntry,
     /// Unlinkable per-anchor creator root authorization public key (`HUMOCO_ROOT_MIG_AUTH_V1`).
     #[serde(with = "serde_hex_32")]
     pub creator_root_pub: [u8; 32],
@@ -103,7 +112,7 @@ pub struct AnchorManifest {
 }
 
 impl AnchorManifest {
-    /// Validates committee bounds, `creator_root_pub`, retention quarter, and every `ServerEntry`.
+    /// Validates timestamp, retention quarter, `creator_root_pub`, and `self.server` (including `HUMOCO-LOCK-DELEGATE-V1`).
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.issued_at_ms == 0 {
             return Err("manifest issued_at_ms must be positive");
@@ -112,27 +121,15 @@ impl AnchorManifest {
         if VerifyingKey::from_bytes(&self.creator_root_pub).is_err() {
             return Err("invalid creator_root_pub Ed25519 key");
         }
-        let committee = self.committee()?;
-        committee.validate()?;
-
-        for server in &self.servers {
-            server.validate()?;
-        }
+        self.server.validate()?;
         Ok(())
     }
 
-    /// Extracts and validates the `LockCommittee` view (`members`, `threshold`) from `self.servers`.
-    pub fn committee(&self) -> Result<LockCommittee, &'static str> {
-        let committee = LockCommittee {
-            members: self.servers.iter().map(|s| s.lock_pub).collect(),
-            threshold: self.threshold,
-        };
-        committee.validate()?;
-        Ok(committee)
-    }
-
     /// Computes the canonical 32-byte pubkey-only `anchor_id` (`HUMOCO_ANCHOR_MANIFEST_V1`)
-    /// matching Layer 1 `voucher.layer2_anchor` (`SPEC.md` §6.3).
+    /// from the fixed 132-byte preimage matching Layer 1 `voucher.layer2_anchor` (`SPEC.md` §6.3).
+    ///
+    /// Preimage: `ANCHOR_MANIFEST_DOMAIN (26B) || server.admin_pub (32B) || server.lock_pub (32B)
+    /// || creator_root_pub (32B) || issued_at_ms.to_le_bytes() (8B) || retain_until_quarter.to_le_bytes() (2B)`.
     ///
     /// Domain separation (`ANCHOR_MANIFEST_DOMAIN`) keeps `Voucher.layer2_anchor` opaque and
     /// allows future L2 backends to introduce separate anchor formats under distinct domain tags
@@ -140,14 +137,9 @@ impl AnchorManifest {
     pub fn anchor_id(&self) -> Result<[u8; 32], &'static str> {
         self.validate()?;
 
-        let mut buf = Vec::with_capacity(512);
+        let mut buf = Vec::with_capacity(132);
         buf.extend_from_slice(ANCHOR_MANIFEST_DOMAIN);
-        buf.push(self.threshold);
-        let server_count = u8::try_from(self.servers.len()).map_err(|_| "server count overflow")?;
-        buf.push(server_count);
-        for server in &self.servers {
-            server.write_canonical(&mut buf);
-        }
+        self.server.write_canonical(&mut buf);
         buf.extend_from_slice(&self.creator_root_pub);
         buf.extend_from_slice(&self.issued_at_ms.to_le_bytes());
         buf.extend_from_slice(&self.retain_until_quarter.to_le_bytes());
@@ -164,20 +156,14 @@ impl AnchorManifest {
         Ok(())
     }
 
-    /// Returns `true` when two manifests share identical threshold, `creator_root_pub`,
-    /// `issued_at_ms`, retention quarter, and ordered server identities (`admin_pub`, `lock_pub`),
-    /// ignoring mutable server locator URLs and locator signatures.
+    /// Returns `true` when two manifests share identical `creator_root_pub`, `issued_at_ms`,
+    /// retention quarter, and server identity (`admin_pub`, `lock_pub`), ignoring mutable server
+    /// locator URLs and locator signatures.
     pub fn same_identity(&self, other: &Self) -> bool {
-        self.threshold == other.threshold
-            && self.creator_root_pub == other.creator_root_pub
+        self.creator_root_pub == other.creator_root_pub
             && self.issued_at_ms == other.issued_at_ms
             && self.retain_until_quarter == other.retain_until_quarter
-            && self.servers.len() == other.servers.len()
-            && self
-                .servers
-                .iter()
-                .zip(&other.servers)
-                .all(|(a, b)| a.same_identity(b))
+            && self.server.same_identity(&other.server)
     }
 
     /// Merges newer admin-signed `(write_url, read_url, locator_issued_at, locator_sig)` locators
@@ -188,17 +174,14 @@ impl AnchorManifest {
         if !self.same_identity(candidate) {
             return Err("candidate manifest does not match local manifest identity");
         }
-        let mut changed = false;
-        for (cur, cand) in self.servers.iter_mut().zip(&candidate.servers) {
-            if cand.locator_issued_at > cur.locator_issued_at {
-                cur.write_url = cand.write_url.clone();
-                cur.read_url = cand.read_url.clone();
-                cur.locator_issued_at = cand.locator_issued_at;
-                cur.locator_sig = cand.locator_sig;
-                changed = true;
-            }
+        if candidate.server.locator_issued_at > self.server.locator_issued_at {
+            self.server.write_url = candidate.server.write_url.clone();
+            self.server.read_url = candidate.server.read_url.clone();
+            self.server.locator_issued_at = candidate.server.locator_issued_at;
+            self.server.locator_sig = candidate.server.locator_sig;
+            return Ok(true);
         }
-        Ok(changed)
+        Ok(false)
     }
 
     /// Verifies two optional manifest candidates against `anchor_id` and returns a single manifest
@@ -336,8 +319,7 @@ mod tests {
             .verifying_key()
             .to_bytes();
         AnchorManifest {
-            threshold: 2,
-            servers: vec![sample_server(1), sample_server(2), sample_server(3)],
+            server: sample_server(1),
             creator_root_pub,
             issued_at_ms: 1_794_916_800_000,
             retain_until_quarter: encode_quarter(2031, 2).unwrap(),
@@ -351,25 +333,20 @@ mod tests {
             .verifying_key()
             .to_bytes();
         let m1 = AnchorManifest {
-            threshold: 1,
-            servers: vec![sample_server(7)],
+            server: sample_server(7),
             creator_root_pub,
             issued_at_ms: 1_794_916_800_000,
             retain_until_quarter: encode_quarter(2031, 4).unwrap(),
         };
         let id1 = m1.anchor_id().unwrap();
-        let committee = m1.committee().unwrap();
-        assert_eq!(committee.members.len(), 1);
-        assert_eq!(committee.threshold, 1);
-        assert_eq!(committee.needed_trusted(), 1);
 
         let mut moved = m1.clone();
         relocate_server(
-            &mut moved.servers[0],
+            &mut moved.server,
             &admin_sk,
             "https://regional-ha.example.org/sync.php",
             "https://regional-ha.example.org/locks",
-            m1.servers[0].locator_issued_at + 300,
+            m1.server.locator_issued_at + 300,
         );
         assert_eq!(moved.anchor_id().unwrap(), id1);
         assert!(moved.verify_anchor_id(&id1).is_ok());
@@ -378,8 +355,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            merged.servers[0].write_url,
+            merged.server.write_url,
             "https://regional-ha.example.org/sync.php"
+        );
+        assert_eq!(
+            merged.server.read_url,
+            "https://regional-ha.example.org/locks"
         );
     }
 
@@ -397,32 +378,59 @@ mod tests {
             Err("manifest anchor_id mismatch")
         );
 
-        // Invalid threshold rejected
-        let mut bad_q = m1.clone();
-        bad_q.threshold = 1; // 2*1 <= 3
+        let mut diff_admin_sk = m1.clone();
+        let alt_admin_sk = SigningKey::from_bytes(&[9; 32]);
+        diff_admin_sk.server.admin_pub = alt_admin_sk.verifying_key().to_bytes();
+        relocate_server(
+            &mut diff_admin_sk.server,
+            &alt_admin_sk,
+            &m1.server.write_url,
+            &m1.server.read_url,
+            m1.server.locator_issued_at,
+        );
+        assert_ne!(id1, diff_admin_sk.anchor_id().unwrap());
+
+        let mut diff_lock = m1.clone();
+        let admin_sk_1 = SigningKey::from_bytes(&[1; 32]);
+        diff_lock.server.lock_pub = SigningKey::from_bytes(&[102; 32])
+            .verifying_key()
+            .to_bytes();
+        relocate_server(
+            &mut diff_lock.server,
+            &admin_sk_1,
+            &m1.server.write_url,
+            &m1.server.read_url,
+            m1.server.locator_issued_at,
+        );
+        assert_ne!(id1, diff_lock.anchor_id().unwrap());
+
+        // Zero issued_at_ms rejected
+        let mut zero_issued = m1.clone();
+        zero_issued.issued_at_ms = 0;
         assert_eq!(
-            bad_q.validate().unwrap_err(),
-            "committee threshold must satisfy 2 * threshold > members.len()"
+            zero_issued.validate().unwrap_err(),
+            "manifest issued_at_ms must be positive"
         );
 
-        // JSON roundtrip preserves exact anchor_id
+        // JSON roundtrip preserves exact anchor_id and uses `server` without `threshold`/`servers`
         let json = serde_json::to_string(&m1).unwrap();
+        assert!(!json.contains("threshold"));
+        assert!(!json.contains("servers"));
         let decoded: AnchorManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.anchor_id().unwrap(), id1);
 
         // Relocating locator URLs with identical keys and valid admin signature preserves anchor_id
-        let admin_sk_0 = SigningKey::from_bytes(&[1; 32]);
         let mut relocated = m1.clone();
         relocate_server(
-            &mut relocated.servers[0],
-            &admin_sk_0,
+            &mut relocated.server,
+            &admin_sk_1,
             "https://moved-s1.example/sync.php",
             "https://moved-s1.example/d-0001",
-            m1.servers[0].locator_issued_at + 10,
+            m1.server.locator_issued_at + 10,
         );
         relocated.validate().unwrap();
         assert_eq!(relocated.anchor_id().unwrap(), id1);
-        assert!(relocated.servers[0].same_identity(&m1.servers[0]));
+        assert!(relocated.server.same_identity(&m1.server));
     }
 
     #[test]
@@ -432,7 +440,7 @@ mod tests {
         m1.validate().unwrap();
 
         let mut tampered_write = m1.clone();
-        tampered_write.servers[0].write_url = "https://evil-proxy.tld/sync.php".into();
+        tampered_write.server.write_url = "https://evil-proxy.tld/sync.php".into();
         assert_eq!(
             tampered_write.validate(),
             Err("invalid server locator_sig delegation signature")
@@ -443,7 +451,7 @@ mod tests {
         );
 
         let mut tampered_read = m1.clone();
-        tampered_read.servers[1].read_url = "https://evil-proxy.tld/locks".into();
+        tampered_read.server.read_url = "https://evil-proxy.tld/locks".into();
         assert_eq!(
             tampered_read.validate(),
             Err("invalid server locator_sig delegation signature")
@@ -457,21 +465,21 @@ mod tests {
         ] {
             let mut bad = m1.clone();
             relocate_server(
-                &mut bad.servers[0],
+                &mut bad.server,
                 &admin_sk,
                 bad_url,
-                &m1.servers[0].read_url,
-                m1.servers[0].locator_issued_at + 1,
+                &m1.server.read_url,
+                m1.server.locator_issued_at + 1,
             );
             assert_eq!(bad.validate(), Err("invalid server write_url locator"));
         }
 
         let mut zero_ts = m1.clone();
         relocate_server(
-            &mut zero_ts.servers[0],
+            &mut zero_ts.server,
             &admin_sk,
-            &m1.servers[0].write_url,
-            &m1.servers[0].read_url,
+            &m1.server.write_url,
+            &m1.server.read_url,
             0,
         );
         assert_eq!(
@@ -481,53 +489,47 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_verified_locators_parallel_moves_and_rejections() {
+    fn test_merge_verified_locators_relocation_and_rejections() {
         let admin_sk_1 = SigningKey::from_bytes(&[1; 32]);
-        let admin_sk_2 = SigningKey::from_bytes(&[2; 32]);
         let base = sample_manifest();
         let anchor_id = base.anchor_id().unwrap();
 
-        let mut cand_s1 = base.clone();
+        let mut newer = base.clone();
         relocate_server(
-            &mut cand_s1.servers[0],
+            &mut newer.server,
             &admin_sk_1,
             "https://s1-new.example/sync.php",
             "https://s1-new.example/locks",
-            base.servers[0].locator_issued_at + 100,
+            base.server.locator_issued_at + 100,
         );
 
-        let mut cand_s2 = base.clone();
-        relocate_server(
-            &mut cand_s2.servers[1],
-            &admin_sk_2,
-            "https://s2-new.example/sync.php",
-            "https://s2-new.example/locks",
-            base.servers[1].locator_issued_at + 50,
-        );
-
-        let merged =
-            AnchorManifest::merge_verified_locators(&anchor_id, Some(&cand_s1), Some(&cand_s2))
-                .unwrap()
-                .unwrap();
-        assert_eq!(
-            merged.servers[0].write_url,
-            "https://s1-new.example/sync.php"
-        );
-        assert_eq!(
-            merged.servers[1].write_url,
-            "https://s2-new.example/sync.php"
-        );
+        let merged = AnchorManifest::merge_verified_locators(&anchor_id, Some(&base), Some(&newer))
+            .unwrap()
+            .unwrap();
+        assert_eq!(merged.server.write_url, "https://s1-new.example/sync.php");
+        assert_eq!(merged.server.read_url, "https://s1-new.example/locks");
         assert_eq!(merged.anchor_id().unwrap(), anchor_id);
 
-        // Stale candidate produces no change
+        // Stale or equal-timestamp candidate produces no change
         let mut copy = merged.clone();
         assert!(!copy.merge_locators(&base).unwrap());
         assert_eq!(copy, merged);
 
+        let mut same_ts_other_url = merged.clone();
+        relocate_server(
+            &mut same_ts_other_url.server,
+            &admin_sk_1,
+            "https://s1-same-ts.example/sync.php",
+            "https://s1-same-ts.example/locks",
+            merged.server.locator_issued_at,
+        );
+        assert!(!copy.merge_locators(&same_ts_other_url).unwrap());
+        assert_eq!(copy, merged);
+
         // Forged signature rejected
         let mut forged = base.clone();
-        forged.servers[0].locator_issued_at += 200;
-        forged.servers[0].write_url = "https://forged.example/sync.php".into();
+        forged.server.locator_issued_at += 200;
+        forged.server.write_url = "https://forged.example/sync.php".into();
         assert_eq!(
             AnchorManifest::merge_verified_locators(&anchor_id, Some(&base), Some(&forged)),
             Err("invalid server locator_sig delegation signature")
@@ -545,7 +547,7 @@ mod tests {
     #[test]
     fn test_same_identity_detects_every_single_field_mutation() {
         let base = sample_manifest();
-        let s1 = base.servers[0].clone();
+        let s1 = base.server.clone();
         assert!(s1.same_identity(&s1));
 
         // ServerEntry::same_identity must reject differing admin_pub OR differing lock_pub independently.
@@ -560,10 +562,6 @@ mod tests {
         assert!(base.same_identity(&base));
 
         // Each identity field mutation independently flips AnchorManifest::same_identity to false.
-        let mut diff_threshold = base.clone();
-        diff_threshold.threshold = 1;
-        assert!(!base.same_identity(&diff_threshold));
-
         let mut diff_creator = base.clone();
         diff_creator.creator_root_pub[0] ^= 0x01;
         assert!(!base.same_identity(&diff_creator));
@@ -576,12 +574,8 @@ mod tests {
         diff_retain.retain_until_quarter += 1;
         assert!(!base.same_identity(&diff_retain));
 
-        let mut diff_len = base.clone();
-        diff_len.servers.pop();
-        assert!(!base.same_identity(&diff_len));
-
         let mut diff_server = base.clone();
-        diff_server.servers[1].lock_pub[0] ^= 0x01;
+        diff_server.server.lock_pub[0] ^= 0x01;
         assert!(!base.same_identity(&diff_server));
     }
 

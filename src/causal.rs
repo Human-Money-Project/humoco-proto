@@ -106,7 +106,7 @@ pub fn hash_encrypted_payload(encrypted_payload: &[u8; HOP_ENCRYPTED_PAYLOAD_LEN
 /// keep free of HTTP/PHP/Sync-server specifics so a future HMNN backend can adopt it verbatim.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CausalOutputProof {
-    /// Voucher-pinned committee anchor identifier (`anchor_id`).
+    /// Voucher-pinned Sync-Lock anchor identifier (`anchor_id`).
     #[serde(with = "serde_hex_32")]
     pub anchor_id: [u8; 32],
     /// Canonical set-wide slot identifier for this hop.
