@@ -4,8 +4,8 @@
 use crate::hmnn::codec::{Reader, Writer};
 use crate::hmnn::constants::{
     ANCHOR_LOCKS_MAGIC, DEFAULT_INITIAL_ALLOWANCE, DELTA_PAGE_MAGIC, HMNN_ANCHOR_PARAMS_LEN,
-    HMNN_PEER_HTTP_V1_DOMAIN, LARGE_INITIAL_ALLOWANCE, LOCK_BATCH_REQ_MAGIC,
-    LOCK_BATCH_RESP_MAGIC, MAX_BATCH_ENTRIES, MAX_SNAPSHOT_PAGE_BYTES, SNAPSHOT_PAGE_MAGIC,
+    HMNN_PEER_HTTP_V1_DOMAIN, LARGE_INITIAL_ALLOWANCE, LOCK_BATCH_REQ_MAGIC, LOCK_BATCH_RESP_MAGIC,
+    MAX_BATCH_ENTRIES, MAX_SNAPSHOT_PAGE_BYTES, SNAPSHOT_PAGE_MAGIC,
 };
 use crate::hmnn::error::HmnnWireError;
 use crate::hmnn::governance::{
@@ -15,10 +15,8 @@ use crate::hmnn::governance::{
 use crate::hmnn::quorum::{CommitQc, HmnnAnchorParams, HmnnEquivocationProof, HmnnShardReceipt};
 use crate::hmnn::snapshot::VmRollbackStamp;
 use crate::hmnn::stamp::{StampAttachment, StampPurpose};
+use crate::{serde_hex_32, serde_hex_64, verify_ed25519_strict, LockEntry, LOCK_ENTRY_WIRE_LEN};
 use ed25519_dalek::{Signer, SigningKey};
-use crate::{
-    serde_hex_32, serde_hex_64, verify_ed25519_strict, LockEntry, LOCK_ENTRY_WIRE_LEN,
-};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -286,7 +284,9 @@ impl LockBatchResponse {
         let mut results = Vec::with_capacity(count);
         for _ in 0..count {
             match r.read_u8()? {
-                0 => results.push(BatchLockOutcome::Receipt(HmnnShardReceipt::decode_from(&mut r)?)),
+                0 => results.push(BatchLockOutcome::Receipt(HmnnShardReceipt::decode_from(
+                    &mut r,
+                )?)),
                 1 => results.push(BatchLockOutcome::CommitQc(CommitQc::decode_from(&mut r)?)),
                 other => return Err(HmnnWireError::InvalidTag(other)),
             }
@@ -404,6 +404,7 @@ impl AnchorLocksResponse {
         }
         let epoch_id = r.read_u32()?;
         let count = usize::from(r.read_u16()?);
+        r.check_capacity(count, 1 + 1 + LOCK_ENTRY_WIRE_LEN + 1 + 1)?;
         let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
             let state = WireSlotStateTag::from_u8(r.read_u8()?)?;
@@ -423,6 +424,7 @@ impl AnchorLocksResponse {
             } else {
                 None
             };
+            validate_slot_state_fields(state, &entry_a, entry_b.as_ref(), commit_qc.as_ref())?;
             slots.push(AnchorLockSlotView {
                 state,
                 branch_allowance,
@@ -440,11 +442,53 @@ impl AnchorLocksResponse {
     }
 }
 
+fn validate_slot_state_fields(
+    state: WireSlotStateTag,
+    entry_a: &LockEntry,
+    entry_b: Option<&LockEntry>,
+    commit_qc: Option<&CommitQc>,
+) -> Result<(), HmnnWireError> {
+    if entry_a.pow_nonce != 0 {
+        return Err(HmnnWireError::NonZeroPowNonce(entry_a.pow_nonce));
+    }
+    if let Some(b) = entry_b {
+        if b.pow_nonce != 0 {
+            return Err(HmnnWireError::NonZeroPowNonce(b.pow_nonce));
+        }
+    }
+    match state {
+        WireSlotStateTag::FirstWrite => {
+            if entry_b.is_some() || commit_qc.is_some() {
+                return Err(HmnnWireError::InvalidBatch(
+                    "FirstWrite slot view must not contain entry_b or commit_qc",
+                ));
+            }
+        }
+        WireSlotStateTag::Conflict | WireSlotStateTag::DualQcLocked => {
+            if entry_b.is_none() || commit_qc.is_some() {
+                return Err(HmnnWireError::InvalidBatch(
+                    "Conflict/DualQcLocked slot view requires entry_b without commit_qc",
+                ));
+            }
+        }
+        WireSlotStateTag::Finalized => {
+            if entry_b.is_some() || commit_qc.is_none() {
+                return Err(HmnnWireError::InvalidBatch(
+                    "Finalized slot view requires commit_qc without entry_b",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Single entry in `DeltaPageResponse` (`GET /v1/sync/delta`, `SPEC.md` §6.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeltaRecord {
     /// Monotonic `INGRESS_LOG` sequence number.
     pub seq: u64,
+    /// Shared ingress batch identifier (`> 0` preserves multi-item `bundle_root` grouping).
+    pub batch_id: u64,
     /// Snapshot epoch in which this write landed.
     pub epoch_id: u32,
     /// 66-byte anchor params.
@@ -499,6 +543,7 @@ impl DeltaPageResponse {
         w.write_u16(count);
         for rec in &self.records {
             w.write_u64(rec.seq);
+            w.write_u64(rec.batch_id);
             w.write_u32(rec.epoch_id);
             w.write_fixed(&rec.anchor_params.to_bytes());
             w.write_fixed(
@@ -542,9 +587,14 @@ impl DeltaPageResponse {
         let has_more = r.read_bool_u8()?;
         let vm_stamp = VmRollbackStamp::decode_from(&mut r)?;
         let count = usize::from(r.read_u16()?);
+        r.check_capacity(
+            count,
+            8 + 8 + 4 + HMNN_ANCHOR_PARAMS_LEN + LOCK_ENTRY_WIRE_LEN + 4,
+        )?;
         let mut records = Vec::with_capacity(count);
         for _ in 0..count {
             let seq = r.read_u64()?;
+            let batch_id = r.read_u64()?;
             let rec_epoch_id = r.read_u32()?;
             let anchor_params =
                 HmnnAnchorParams::from_bytes(&r.read_fixed::<HMNN_ANCHOR_PARAMS_LEN>()?)?;
@@ -567,6 +617,7 @@ impl DeltaPageResponse {
             };
             records.push(DeltaRecord {
                 seq,
+                batch_id,
                 epoch_id: rec_epoch_id,
                 anchor_params,
                 lock_entry,
@@ -694,11 +745,20 @@ impl SnapshotPageResponse {
         let next_cursor = r.read_u64()?;
         let has_more = r.read_bool_u8()?;
         let count = usize::from(r.read_u16()?);
+        r.check_capacity(
+            count,
+            1 + HMNN_ANCHOR_PARAMS_LEN + 3 + LOCK_ENTRY_WIRE_LEN + 2,
+        )?;
         let mut records = Vec::with_capacity(count);
         for _ in 0..count {
             let bucket = r.read_u8()?;
             let anchor_params =
                 HmnnAnchorParams::from_bytes(&r.read_fixed::<HMNN_ANCHOR_PARAMS_LEN>()?)?;
+            if bucket != anchor_params.anchor_id()[0] {
+                return Err(HmnnWireError::InvalidBatch(
+                    "snapshot bucket mismatches anchor_id[0]",
+                ));
+            }
             let state = WireSlotStateTag::from_u8(r.read_u8()?)?;
             let branch_allowance = r.read_u8()?;
             let path_split_count = r.read_u8()?;
@@ -717,6 +777,7 @@ impl SnapshotPageResponse {
             } else {
                 None
             };
+            validate_slot_state_fields(state, &entry_a, entry_b.as_ref(), commit_qc.as_ref())?;
             records.push(SnapshotSlotRecord {
                 bucket,
                 anchor_params,

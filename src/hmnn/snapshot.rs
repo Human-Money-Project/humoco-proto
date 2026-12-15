@@ -1,10 +1,13 @@
 //! 3-step `EpochFrozenSnapshot`, 256-bucket `8 KB` anti-entropy digests, and `VmRollbackStamp` (`SPEC.md` §7.1–§7.2).
 
 use crate::hmnn::codec::{Reader, Writer};
-use crate::hmnn::constants::{HMNN_SNAPSHOT_V1_DOMAIN, SNAPSHOT_BUCKET_COUNT};
+use crate::hmnn::constants::{
+    HMNN_SNAPSHOT_V1_DOMAIN, HMNN_VM_STAMP_V1_DOMAIN, SNAPSHOT_BUCKET_COUNT,
+};
 use crate::hmnn::error::HmnnWireError;
 use crate::hmnn::quorum::QuorumSigBundle;
-use crate::serde_hex_32;
+use crate::{serde_hex_32, serde_hex_64, verify_ed25519_strict};
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -18,22 +21,81 @@ pub struct VmRollbackStamp {
     /// SHA-256 fingerprint of `(epoch_id, write_seq, count, sha256_xor_fingerprint)`.
     #[serde(with = "serde_hex_32")]
     pub signing_state_hash: [u8; 32],
+    /// Self-signed Ed25519 signature over `(network_id, lock_pub, epoch_id, write_seq, signing_state_hash)`.
+    #[serde(with = "serde_hex_64")]
+    pub sig: [u8; 64],
 }
 
 impl VmRollbackStamp {
-    /// Encodes `4 + 8 + 32 = 44` bytes.
+    /// Computes `SHA-256(b"HUMOCO_HMNN_VM_STAMP_V1\0" || network_id || lock_pub || epoch_le || write_seq_le || signing_state_hash)`.
+    pub fn compute_digest(
+        network_id: &[u8; 32],
+        lock_pub: &[u8; 32],
+        epoch_id: u32,
+        write_seq: u64,
+        signing_state_hash: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(HMNN_VM_STAMP_V1_DOMAIN);
+        h.update(network_id);
+        h.update(lock_pub);
+        h.update(epoch_id.to_le_bytes());
+        h.update(write_seq.to_le_bytes());
+        h.update(signing_state_hash);
+        h.finalize().into()
+    }
+
+    /// Creates a self-signed `VmRollbackStamp` using the node's hot `lock_sk`.
+    pub fn sign_with_key(
+        network_id: &[u8; 32],
+        epoch_id: u32,
+        write_seq: u64,
+        signing_state_hash: [u8; 32],
+        lock_sk: &SigningKey,
+    ) -> Self {
+        let lock_pub = lock_sk.verifying_key().to_bytes();
+        let digest = Self::compute_digest(
+            network_id,
+            &lock_pub,
+            epoch_id,
+            write_seq,
+            &signing_state_hash,
+        );
+        Self {
+            epoch_id,
+            write_seq,
+            signing_state_hash,
+            sig: lock_sk.sign(&digest).to_bytes(),
+        }
+    }
+
+    /// Strictly verifies this `VmRollbackStamp` against `(network_id, lock_pub)`.
+    pub fn verify(&self, network_id: &[u8; 32], lock_pub: &[u8; 32]) -> bool {
+        let digest = Self::compute_digest(
+            network_id,
+            lock_pub,
+            self.epoch_id,
+            self.write_seq,
+            &self.signing_state_hash,
+        );
+        verify_ed25519_strict(lock_pub, &digest, &self.sig)
+    }
+
+    /// Encodes `4 + 8 + 32 + 64 = 108` bytes.
     pub fn encode_into(&self, writer: &mut Writer) {
         writer.write_u32(self.epoch_id);
         writer.write_u64(self.write_seq);
         writer.write_fixed(&self.signing_state_hash);
+        writer.write_fixed(&self.sig);
     }
 
-    /// Decodes 44 bytes from `reader`.
+    /// Decodes 108 bytes from `reader`.
     pub fn decode_from(reader: &mut Reader<'_>) -> Result<Self, HmnnWireError> {
         Ok(Self {
             epoch_id: reader.read_u32()?,
             write_seq: reader.read_u64()?,
             signing_state_hash: reader.read_fixed::<32>()?,
+            sig: reader.read_fixed::<64>()?,
         })
     }
 }
@@ -76,7 +138,12 @@ pub fn compute_snapshot_digests(
     epoch_id: u32,
     slots: &[SnapshotSlotDigestInput],
     accounting_items: &[AccountingDigestItem],
-) -> ([[u8; 32]; SNAPSHOT_BUCKET_COUNT], [u8; 32], [u8; 32], [u8; 32]) {
+) -> (
+    [[u8; 32]; SNAPSHOT_BUCKET_COUNT],
+    [u8; 32],
+    [u8; 32],
+    [u8; 32],
+) {
     let mut bucketed: Vec<Vec<&SnapshotSlotDigestInput>> = vec![Vec::new(); SNAPSHOT_BUCKET_COUNT];
     for s in slots {
         bucketed[usize::from(s.bucket)].push(s);
@@ -185,7 +252,19 @@ pub struct EpochFrozenSnapshot {
 }
 
 impl EpochFrozenSnapshot {
-    /// Verifies `snapshot_root` derivation and `>= Q(N)` `lock_pubkeys` signatures.
+    /// Computes the full snapshot quorum signing digest covering `snapshot_root` plus metadata fields.
+    pub fn signing_digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(HMNN_SNAPSHOT_V1_DOMAIN);
+        h.update([0x06]);
+        h.update(self.snapshot_root);
+        h.update(self.roster_epoch_id.to_le_bytes());
+        h.update(self.finalized_depth0_count.to_le_bytes());
+        h.update(self.finalized_weight_units.to_le_bytes());
+        h.finalize().into()
+    }
+
+    /// Verifies `snapshot_root` derivation and `>= Q(N)` `lock_pubkeys` signatures over `signing_digest()`.
     pub fn verify(&self, lock_pubkeys: &[[u8; 32]]) -> Result<(), HmnnWireError> {
         let expected_root = compute_snapshot_root(
             &self.network_id,
@@ -198,7 +277,8 @@ impl EpochFrozenSnapshot {
                 "EpochFrozenSnapshot snapshot_root mismatch",
             ));
         }
-        self.lock_quorum_sigs.verify(lock_pubkeys, &self.snapshot_root)
+        let digest = self.signing_digest();
+        self.lock_quorum_sigs.verify(lock_pubkeys, &digest)
     }
 
     /// Encodes `EpochFrozenSnapshot` into `writer`.

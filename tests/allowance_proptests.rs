@@ -17,7 +17,11 @@ struct BranchNode {
 
 #[derive(Clone, Debug)]
 enum Op {
-    Spend { node_idx: usize, branch: u8, split: bool },
+    Spend {
+        node_idx: usize,
+        branch: u8,
+        split: bool,
+    },
 }
 
 fn simulate_dag(initial_allowance: u8, ops: &[Op]) -> (u64, u64, u64) {
@@ -216,8 +220,14 @@ fn test_tq_7d_quarter_grace_and_month_rollover_grace() {
     // Non-December next-month skew (Apr -> May) and epoch_month == 0 (Jan 2020) boundary
     let may_2026 = encode_epoch_month(2026, 5).unwrap();
     let may_start = ymd_first_utc_secs(2026, 5).unwrap();
-    assert!(is_valid_stamp_epoch_month(may_2026, may_start - STAMP_NEXT_MONTH_SKEW_SECS));
-    assert!(!is_valid_stamp_epoch_month(may_2026, may_start - STAMP_NEXT_MONTH_SKEW_SECS - 1));
+    assert!(is_valid_stamp_epoch_month(
+        may_2026,
+        may_start - STAMP_NEXT_MONTH_SKEW_SECS
+    ));
+    assert!(!is_valid_stamp_epoch_month(
+        may_2026,
+        may_start - STAMP_NEXT_MONTH_SKEW_SECS - 1
+    ));
     let jan_2020_start = ymd_first_utc_secs(2020, 1).unwrap();
     assert!(is_valid_stamp_epoch_month(0, jan_2020_start + 100));
     assert!(!is_valid_stamp_epoch_month(1, jan_2020_start + 100));

@@ -64,7 +64,8 @@ pub fn duration_factor_with_grace(
 
 /// Validates `initial_allowance ∈ {127, 255}` and returns `W_create = (initial_allowance + 1) * T(q)`.
 pub fn required_create_weight(initial_allowance: u8, t_q: u16) -> Result<u16, HmnnWireError> {
-    if initial_allowance != DEFAULT_INITIAL_ALLOWANCE && initial_allowance != LARGE_INITIAL_ALLOWANCE
+    if initial_allowance != DEFAULT_INITIAL_ALLOWANCE
+        && initial_allowance != LARGE_INITIAL_ALLOWANCE
     {
         return Err(HmnnWireError::InvalidAllowance(
             "initial_allowance must be 127 or 255",
@@ -83,9 +84,7 @@ pub fn required_create_weight(initial_allowance: u8, t_q: u16) -> Result<u16, Hm
 
 /// Selects the smallest canonical `CREATE` weight class `{128, 256, 512, 1024}` covering `required`.
 pub fn select_create_weight_class(required: u16) -> Option<u16> {
-    CREATE_WEIGHT_CLASSES
-        .into_iter()
-        .find(|&wc| wc >= required)
+    CREATE_WEIGHT_CLASSES.into_iter().find(|&wc| wc >= required)
 }
 
 /// Selects the smallest canonical `POSTAGE` weight class `{4, 16, 64, 128}` covering `required`.
@@ -110,7 +109,9 @@ pub fn output_available_allowance(
     output_branch: u8,
 ) -> Result<u8, HmnnWireError> {
     if output_branch > 1 {
-        return Err(HmnnWireError::InvalidAllowance("output_branch must be 0 or 1"));
+        return Err(HmnnWireError::InvalidAllowance(
+            "output_branch must be 0 or 1",
+        ));
     }
     if !parent_has_change {
         if output_branch != 0 {

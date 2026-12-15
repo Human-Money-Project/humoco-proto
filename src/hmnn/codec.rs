@@ -105,6 +105,17 @@ impl<'a> Reader<'a> {
         self.data.len().saturating_sub(self.pos)
     }
 
+    /// Validates `count * min_elem_bytes <= self.remaining()` before pre-allocating vectors.
+    pub fn check_capacity(&self, count: usize, min_elem_bytes: usize) -> Result<(), HmnnWireError> {
+        let min_total = count
+            .checked_mul(min_elem_bytes)
+            .ok_or(HmnnWireError::UnexpectedEof)?;
+        if min_total > self.remaining() {
+            return Err(HmnnWireError::UnexpectedEof);
+        }
+        Ok(())
+    }
+
     /// Fails closed unless every byte in `data` was consumed.
     pub fn finish(&self) -> Result<(), HmnnWireError> {
         if self.remaining() == 0 {

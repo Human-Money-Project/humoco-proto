@@ -226,6 +226,9 @@ pub const HMNN_PEER_HTTP_V1_DOMAIN: &[u8] = b"HUMOCO-HMNN-PEER-V1";
 /// Internal domain tag for ROS-safe 4-clause Blind Schnorr challenge hashing.
 pub const HMNN_CBS_CHAL_V1_DOMAIN: &[u8] = b"HUMOCO_CBS_CHAL_V1";
 
+/// Domain tag for self-signed `VmRollbackStamp` (`H5`).
+pub const HMNN_VM_STAMP_V1_DOMAIN: &[u8] = b"HUMOCO_HMNN_VM_STAMP_V1\0";
+
 /// Computes the unified `2/3` quorum threshold `Q(N)` for `N in 1..=64` (`SPEC.md` §1.1).
 pub fn quorum_threshold(n: usize) -> Result<usize, HmnnWireError> {
     if n == 0 || n > MAX_CELL_OPERATORS {

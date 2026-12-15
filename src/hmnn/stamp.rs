@@ -4,12 +4,14 @@
 use crate::hmnn::allowance::is_valid_stamp_epoch_month;
 use crate::hmnn::codec::{Reader, Writer};
 use crate::hmnn::constants::{
-    BLIND_SCHNORR_STAMP_LEN, CREATE_WEIGHT_CLASSES, DELEGATION_CERT_LEN, HMNN_BUNDLE_ROOT_V1_DOMAIN,
-    HMNN_CBS_CHAL_V1_DOMAIN, HMNN_CERT_V1_DOMAIN, HMNN_STAMP_MSG_V1_DOMAIN,
-    HMNN_STAMP_TWEAK_V1_DOMAIN, MAX_BATCH_ENTRIES, MAX_SERVER_SHARE_BPS, POSTAGE_WEIGHT_CLASSES,
+    BLIND_SCHNORR_STAMP_LEN, CREATE_WEIGHT_CLASSES, DELEGATION_CERT_LEN,
+    HMNN_BUNDLE_ROOT_V1_DOMAIN, HMNN_CBS_CHAL_V1_DOMAIN, HMNN_CERT_V1_DOMAIN,
+    HMNN_STAMP_MSG_V1_DOMAIN, HMNN_STAMP_TWEAK_V1_DOMAIN, MAX_BATCH_ENTRIES, MAX_SERVER_SHARE_BPS,
+    POSTAGE_WEIGHT_CLASSES,
 };
 use crate::hmnn::error::HmnnWireError;
 use crate::hmnn::governance::{AlliedCellEntry, CellStatus};
+use crate::{serde_hex_32, serde_hex_64, verify_ed25519_strict};
 use curve25519_dalek::{
     constants::RISTRETTO_BASEPOINT_POINT,
     ristretto::{CompressedRistretto, RistrettoPoint},
@@ -17,7 +19,6 @@ use curve25519_dalek::{
     traits::IsIdentity,
 };
 use ed25519_dalek::{Signer, SigningKey};
-use crate::{serde_hex_32, serde_hex_64, verify_ed25519_strict};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
@@ -614,7 +615,8 @@ pub fn verify_cell_stamp(
 
     let p_attr_bytes = p_attr.compress().to_bytes();
     let c_prime = cbs_challenge_scalar(&p_attr_bytes, &r_bytes, &salt, msg_h);
-    let check_r = RistrettoPoint::vartime_double_scalar_mul_basepoint(&(-c_prime), &p_attr, &s_prime);
+    let check_r =
+        RistrettoPoint::vartime_double_scalar_mul_basepoint(&(-c_prime), &p_attr, &s_prime);
     if check_r != r_prime {
         return Err(HmnnWireError::InvalidStamp(
             "blind cell_stamp signature verification failed",
@@ -647,9 +649,7 @@ impl StampAttachment {
             ));
         }
         if self.cell_stamp.len() != BLIND_SCHNORR_STAMP_LEN {
-            return Err(HmnnWireError::InvalidStamp(
-                "cell_stamp must be 96 bytes",
-            ));
+            return Err(HmnnWireError::InvalidStamp("cell_stamp must be 96 bytes"));
         }
         writer.write_u8(self.purpose as u8);
         writer.write_u16(self.epoch_month);
@@ -673,9 +673,7 @@ impl StampAttachment {
         let cert = DelegationCert::from_bytes(&cert_bytes)?;
         let cell_stamp = reader.read_bytes_u16(256)?;
         if cell_stamp.len() != BLIND_SCHNORR_STAMP_LEN {
-            return Err(HmnnWireError::InvalidStamp(
-                "cell_stamp must be 96 bytes",
-            ));
+            return Err(HmnnWireError::InvalidStamp("cell_stamp must be 96 bytes"));
         }
         Ok(Self {
             purpose,
@@ -732,7 +730,8 @@ impl StampAttachment {
                 "stamp epoch_month outside UTC +7d/+24h grace window",
             ));
         }
-        self.cert.verify_with_root_key(&issuer_entry.root_stamp_pub)?;
+        self.cert
+            .verify_with_root_key(&issuer_entry.root_stamp_pub)?;
         let p_attr = derive_tweaked_pubkey(
             &self.cert.server_base_pub,
             self.purpose,

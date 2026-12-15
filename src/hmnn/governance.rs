@@ -4,19 +4,19 @@
 use crate::hmnn::codec::{validate_canonical_str, validate_operator_url, Reader, Writer};
 use crate::hmnn::constants::{
     churn_cap, FED_CELL_ENTRY_LEN, HEARTBEAT_INTERVAL_SECS, HMNN_DIR_V1_DOMAIN,
-    HMNN_ENDORSE_V1_DOMAIN, HMNN_GENESIS_V1_DOMAIN, HMNN_HEARTBEAT_V1_DOMAIN,
-    HMNN_HOT_REVOKE_V1_DOMAIN, HMNN_KEY_SUITE_ED25519, HMNN_PROTOCOL_VERSION,
-    HMNN_ROSTER_V1_DOMAIN, HMNN_SWAP_GOV_V1_DOMAIN, LIVE_CLOCK_SKEW_SECS, MAX_CELL_NAME_LEN,
-    MAX_CELL_OPERATORS, MAX_DIRECTORY_BYTES, MAX_HMNN_RETENTION_QUARTERS,
+    HMNN_ENDORSE_V1_DOMAIN, HMNN_EQUIVOCATION_PROOF_LEN, HMNN_GENESIS_V1_DOMAIN,
+    HMNN_HEARTBEAT_V1_DOMAIN, HMNN_HOT_REVOKE_V1_DOMAIN, HMNN_KEY_SUITE_ED25519,
+    HMNN_PROTOCOL_VERSION, HMNN_ROSTER_V1_DOMAIN, HMNN_SWAP_GOV_V1_DOMAIN, LIVE_CLOCK_SKEW_SECS,
+    MAX_CELL_NAME_LEN, MAX_CELL_OPERATORS, MAX_DIRECTORY_BYTES, MAX_HMNN_RETENTION_QUARTERS,
     MIN_CELL_RETENTION_QUARTERS, REMOVAL_NOTICE_WINDOW_SECS, ROSTER_MAX_VALIDITY_SECS,
 };
 use crate::hmnn::error::HmnnWireError;
 use crate::hmnn::quorum::{HmnnEquivocationProof, QuorumSigBundle};
-use ed25519_dalek::{Signer, SigningKey};
 use crate::{
     decode_quarter, format_lock_delegate_message, is_valid_locator_url, serde_hex_32, serde_hex_64,
     verify_ed25519_strict, MAX_SERVER_URL_LEN,
 };
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -371,8 +371,13 @@ impl RosterCheckpoint {
             ));
         }
 
-        // Verify valid SwapGovKey mappings so in-place swaps consume 0 churn slots.
+        let prev_govs: BTreeSet<[u8; 32]> = prev.operators.iter().map(|o| o.gov_pub).collect();
+        let next_govs: BTreeSet<[u8; 32]> = self.operators.iter().map(|o| o.gov_pub).collect();
+
+        // Verify valid SwapGovKey mappings so in-place swaps consume 0 churn slots (strict 1-to-1).
         let mut swapped_old_to_new: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        let mut seen_swap_olds: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut seen_swap_news: BTreeSet<[u8; 32]> = BTreeSet::new();
         for sw in swaps {
             if sw.network_id != self.network_id || sw.epoch_id != self.epoch_id {
                 return Err(HmnnWireError::InvalidRoster(
@@ -380,9 +385,19 @@ impl RosterCheckpoint {
                 ));
             }
             sw.verify()?;
-            if !prev.operators.iter().any(|o| o.gov_pub == sw.old_gov_pub) {
+            if !prev_govs.contains(&sw.old_gov_pub) {
                 return Err(HmnnWireError::InvalidRoster(
                     "SwapGovKey old_gov_pub not in prev roster",
+                ));
+            }
+            if !seen_swap_olds.insert(sw.old_gov_pub) {
+                return Err(HmnnWireError::InvalidRoster(
+                    "duplicate SwapGovKey old_gov_pub",
+                ));
+            }
+            if prev_govs.contains(&sw.new_gov_pub) || !seen_swap_news.insert(sw.new_gov_pub) {
+                return Err(HmnnWireError::InvalidRoster(
+                    "SwapGovKey new_gov_pub collides with existing or swapped operator",
                 ));
             }
             swapped_old_to_new.push((sw.old_gov_pub, sw.new_gov_pub));
@@ -400,10 +415,8 @@ impl RosterCheckpoint {
             }
         }
 
-        let prev_govs: BTreeSet<[u8; 32]> = prev.operators.iter().map(|o| o.gov_pub).collect();
-        let next_govs: BTreeSet<[u8; 32]> = self.operators.iter().map(|o| o.gov_pub).collect();
-        let swapped_olds: BTreeSet<[u8; 32]> = swapped_old_to_new.iter().map(|(o, _)| *o).collect();
-        let swapped_news: BTreeSet<[u8; 32]> = swapped_old_to_new.iter().map(|(_, n)| *n).collect();
+        let swapped_olds = seen_swap_olds;
+        let swapped_news = seen_swap_news;
 
         // Check swapped keys actually swapped into next_govs.
         for (old_k, new_k) in &swapped_old_to_new {
@@ -416,10 +429,15 @@ impl RosterCheckpoint {
 
         let mut removals = 0usize;
         let mut requires_7d_notice = false;
-        for old_op in &prev.operators {
+        for (idx, old_op) in prev.operators.iter().enumerate() {
             if !next_govs.contains(&old_op.gov_pub) && !swapped_olds.contains(&old_op.gov_pub) {
                 removals += 1;
                 let is_voluntary = voluntary_exits.contains(&old_op.gov_pub);
+                if is_voluntary && (self.gov_quorum_sigs.signer_bitmap & (1u64 << idx)) == 0 {
+                    return Err(HmnnWireError::InvalidRoster(
+                        "voluntary_exit requires departing operator gov_sk signature",
+                    ));
+                }
                 let is_equivocating = equiv_gov_pubs.contains(&old_op.gov_pub);
                 if !is_voluntary && !is_equivocating {
                     requires_7d_notice = true;
@@ -1404,6 +1422,7 @@ impl FederationDirectory {
         }
 
         let cell_count = usize::from(r.read_u16()?);
+        r.check_capacity(cell_count, FED_CELL_ENTRY_LEN)?;
         let mut allied_cells = Vec::with_capacity(cell_count);
         for _ in 0..cell_count {
             let chunk = r.read_fixed::<FED_CELL_ENTRY_LEN>()?;
@@ -1411,24 +1430,28 @@ impl FederationDirectory {
         }
 
         let lane_count = usize::from(r.read_u16()?);
+        r.check_capacity(lane_count, 48)?;
         let mut lanes = Vec::with_capacity(lane_count);
         for _ in 0..lane_count {
             lanes.push(DirectoryLaneEntry::decode_from(&mut r)?);
         }
 
         let end_count = usize::from(r.read_u16()?);
+        r.check_capacity(end_count, 100)?;
         let mut endorsements = Vec::with_capacity(end_count);
         for _ in 0..end_count {
             endorsements.push(EndorsementCert::decode_from(&mut r)?);
         }
 
         let rev_count = usize::from(r.read_u16()?);
+        r.check_capacity(rev_count, 160)?;
         let mut revocations = Vec::with_capacity(rev_count);
         for _ in 0..rev_count {
             revocations.push(EndorsementRevocation::decode_from(&mut r)?);
         }
 
         let off_count = usize::from(r.read_u16()?);
+        r.check_capacity(off_count, HMNN_EQUIVOCATION_PROOF_LEN)?;
         let mut offender_proofs = Vec::with_capacity(off_count);
         for _ in 0..off_count {
             let p = HmnnEquivocationProof::decode_from(&mut r)?;
@@ -1457,6 +1480,7 @@ impl FederationDirectory {
     /// Verifies directory signatures against `federation_gov_pubkeys`.
     pub fn verify(&self, federation_gov_pubkeys: &[[u8; 32]]) -> Result<(), HmnnWireError> {
         let digest = self.digest()?;
-        self.cold_quorum_sigs.verify(federation_gov_pubkeys, &digest)
+        self.cold_quorum_sigs
+            .verify(federation_gov_pubkeys, &digest)
     }
 }

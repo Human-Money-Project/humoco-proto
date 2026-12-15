@@ -8,11 +8,11 @@ use crate::hmnn::constants::{
     MAX_CELL_OPERATORS, MAX_HMNN_RETENTION_QUARTERS,
 };
 use crate::hmnn::error::HmnnWireError;
-use ed25519_dalek::{Signer, SigningKey};
 use crate::{
     decode_quarter, quarter_of_timestamp_ms, retention_covers, serde_hex_32, serde_hex_64,
     verify_ed25519_strict,
 };
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -81,12 +81,20 @@ impl HmnnAnchorParams {
         let now_ms = now_utc_secs
             .checked_mul(1_000)
             .ok_or(HmnnWireError::InvalidRetention("timestamp overflow"))?;
-        let current_q = quarter_of_timestamp_ms(now_ms)
-            .ok_or(HmnnWireError::InvalidRetention("invalid current UTC timestamp"))?;
+        let current_q = quarter_of_timestamp_ms(now_ms).ok_or(HmnnWireError::InvalidRetention(
+            "invalid current UTC timestamp",
+        ))?;
         let cap = MAX_HMNN_RETENTION_QUARTERS.min(cell_max_quarters);
         let max_q = current_q
             .checked_add(cap)
             .ok_or(HmnnWireError::InvalidRetention("quarter cap overflow"))?;
+        let _ = crate::bucket_purge_after_secs(self.retain_until_quarter)
+            .map_err(|_| HmnnWireError::InvalidRetention("invalid retain_until_quarter"))?;
+        if self.retain_until_quarter < current_q {
+            return Err(HmnnWireError::InvalidRetention(
+                "retain_until_quarter is already expired",
+            ));
+        }
         if self.retain_until_quarter > max_q {
             return Err(HmnnWireError::InvalidRetention(
                 "retain_until_quarter exceeds retention horizon cap",
@@ -297,7 +305,12 @@ impl HmnnShardReceipt {
 
     /// Computes this receipt's `ReceiptDigest`.
     pub fn receipt_digest(&self) -> [u8; 32] {
-        Self::compute_digest(&self.network_id, self.epoch_id, &self.slot, &self.entry_hash)
+        Self::compute_digest(
+            &self.network_id,
+            self.epoch_id,
+            &self.slot,
+            &self.entry_hash,
+        )
     }
 
     /// Signs a new `HmnnShardReceipt` using the operator's hot `lock_sk`.
@@ -431,9 +444,11 @@ impl CommitQc {
                 ));
             }
             let idx = usize::from(rec.operator_idx);
-            let pk = lock_pubkeys.get(idx).ok_or(HmnnWireError::InvalidQuorumBundle(
-                "operator_idx out of bounds",
-            ))?;
+            let pk = lock_pubkeys
+                .get(idx)
+                .ok_or(HmnnWireError::InvalidQuorumBundle(
+                    "operator_idx out of bounds",
+                ))?;
             rec.verify(pk)?;
             indexed.push((idx, rec.sig));
         }
@@ -451,7 +466,12 @@ impl CommitQc {
 
     /// Computes the `ReceiptDigest` signed by `quorum_sigs`.
     pub fn receipt_digest(&self) -> [u8; 32] {
-        HmnnShardReceipt::compute_digest(&self.network_id, self.epoch_id, &self.slot, &self.entry_hash)
+        HmnnShardReceipt::compute_digest(
+            &self.network_id,
+            self.epoch_id,
+            &self.slot,
+            &self.entry_hash,
+        )
     }
 
     /// Verifies `CommitQc` strictly against `lock_pubkeys` of `Roster_{epoch_id}`.

@@ -43,7 +43,11 @@ fn build_sample_root_batch(home_cell_id: [u8; 32]) -> LockBatchRequest {
     };
     proof0.causal_sig = sender_sk.sign(&proof0.digest().unwrap()).to_bytes();
     let root_mig_sig = creator_sk
-        .sign(&compute_root_mig_auth_digest(&anchor_id, &slot0, &sender_pub))
+        .sign(&compute_root_mig_auth_digest(
+            &anchor_id,
+            &slot0,
+            &sender_pub,
+        ))
         .to_bytes();
     let entry0 = LockEntry {
         slot: slot0,
@@ -164,7 +168,10 @@ fn kat_02_quorum_sig_bundle_commit_qc_and_equivocation() {
 
     let rec_bytes = receipts[0].to_bytes().unwrap();
     assert_eq!(rec_bytes.len(), 176);
-    assert_eq!(HmnnShardReceipt::from_bytes(&rec_bytes).unwrap(), receipts[0]);
+    assert_eq!(
+        HmnnShardReceipt::from_bytes(&rec_bytes).unwrap(),
+        receipts[0]
+    );
     let mut bad_rec = rec_bytes;
     bad_rec[110] = 1;
     assert_eq!(
@@ -208,7 +215,10 @@ fn kat_02_quorum_sig_bundle_commit_qc_and_equivocation() {
     let proof = HmnnEquivocationProof::from_receipts(&equiv_rec_b, &receipts[2], pubs[2]).unwrap();
     let proof_bytes = proof.to_bytes();
     assert_eq!(proof_bytes.len(), 294);
-    assert_eq!(HmnnEquivocationProof::from_bytes(&proof_bytes).unwrap(), proof);
+    assert_eq!(
+        HmnnEquivocationProof::from_bytes(&proof_bytes).unwrap(),
+        proof
+    );
     proof.verify().unwrap();
 
     // Non-zero-index quorum (signers 2..7), tampered trailing signature, N=64 edge, and bad equivocation proofs
@@ -238,12 +248,12 @@ fn kat_02_quorum_sig_bundle_commit_qc_and_equivocation() {
     let full_pubs: Vec<[u8; 32]> = (100u8..164)
         .map(|i| det_key(i).verifying_key().to_bytes())
         .collect();
-    let mut full_sks: Vec<(usize, SigningKey)> = (100u8..164)
-        .map(det_key)
-        .enumerate()
+    let mut full_sks: Vec<(usize, SigningKey)> = (100u8..164).map(det_key).enumerate().collect();
+    let mut pairs: Vec<([u8; 32], SigningKey)> = full_pubs
+        .iter()
+        .copied()
+        .zip(full_sks.drain(..).map(|(_, sk)| sk))
         .collect();
-    let mut pairs: Vec<([u8; 32], SigningKey)> =
-        full_pubs.iter().copied().zip(full_sks.drain(..).map(|(_, sk)| sk)).collect();
     pairs.sort_by_key(|(pk, _)| *pk);
     let sorted_full_pubs: Vec<[u8; 32]> = pairs.iter().map(|(pk, _)| *pk).collect();
     let full_receipts: Vec<HmnnShardReceipt> = pairs
@@ -597,8 +607,10 @@ fn kat_05c_peer_envelope_digest_and_nonzero_pow_rejected() {
     assert_eq!(ts_str, now_utc.to_string());
     let mut sig_bytes = [0u8; 64];
     hex::decode_to_slice(&sig_hex, &mut sig_bytes).unwrap();
-    verify_peer_envelope(&peer_pub, "POST", "/v1/lock", now_utc, &nonce_hex, body, &sig_bytes)
-        .unwrap();
+    verify_peer_envelope(
+        &peer_pub, "POST", "/v1/lock", now_utc, &nonce_hex, body, &sig_bytes,
+    )
+    .unwrap();
 
     let mut bad_req = build_sample_root_batch([0x77; 32]);
     bad_req.items[0].lock_entry.pow_nonce = 1;
