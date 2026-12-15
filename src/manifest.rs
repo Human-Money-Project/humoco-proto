@@ -19,6 +19,7 @@ pub const MAX_SERVER_URL_LEN: usize = 2048;
 
 /// Public identity and signed endpoint coordinates of a single Sync Lock server (`SPEC.md` §6.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerEntry {
     /// Authenticated write endpoint base URL (e.g., `https://host/sync.php`).
     pub write_url: String,
@@ -99,6 +100,7 @@ impl ServerEntry {
 /// server (`N = 1`) with NO `backend_type` or `version` field. Alternative L2 backends (such as a
 /// future HMNN mesh) branch above the manifest via distinct domain tags on `Voucher.layer2_anchor`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnchorManifest {
     /// Immutable Sync Lock server pinned for this voucher (`N = 1`).
     pub server: ServerEntry,
@@ -210,6 +212,7 @@ impl AnchorManifest {
 
 /// Server-signed offline genesis ticket authorizing initial bucket creation for an anchor set (`SPEC.md` §6.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenesisTicket {
     /// Canonical 32-byte `anchor_id` authorized by this ticket.
     #[serde(with = "serde_hex_32")]
@@ -602,5 +605,65 @@ mod tests {
         zero_slot.bound_root_slot = Some([0u8; 32]);
         zero_slot.sig = sk.sign(&zero_slot.digest()).to_bytes();
         assert!(!zero_slot.verify());
+    }
+
+    #[test]
+    fn test_manifest_structs_deny_unknown_fields() {
+        let manifest = sample_manifest();
+
+        let mut server_val = serde_json::to_value(&manifest.server).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ServerEntry>(server_val.clone()).unwrap(),
+            manifest.server
+        );
+        server_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_string(), serde_json::json!(1));
+        let err = serde_json::from_value::<ServerEntry>(server_val).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `extra`"),
+            "unexpected error: {err}"
+        );
+
+        let mut man_val = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AnchorManifest>(man_val.clone()).unwrap(),
+            manifest
+        );
+        man_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_string(), serde_json::json!(1));
+        let err = serde_json::from_value::<AnchorManifest>(man_val).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `extra`"),
+            "unexpected error: {err}"
+        );
+
+        let sk = SigningKey::from_bytes(&[42; 32]);
+        let mut ticket = GenesisTicket {
+            anchor_id: [0x11; 32],
+            retain_until_quarter: encode_quarter(2031, 2).unwrap(),
+            issued_at: 1_794_916_800,
+            lock_pub: sk.verifying_key().to_bytes(),
+            bound_root_slot: None,
+            sig: [0u8; 64],
+        };
+        ticket.sig = sk.sign(&ticket.digest()).to_bytes();
+        let mut ticket_val = serde_json::to_value(&ticket).unwrap();
+        assert_eq!(
+            serde_json::from_value::<GenesisTicket>(ticket_val.clone()).unwrap(),
+            ticket
+        );
+        ticket_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_string(), serde_json::json!(1));
+        let err = serde_json::from_value::<GenesisTicket>(ticket_val).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `extra`"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -423,16 +423,18 @@ fn proto_retention_rejects_expired_quarter() {
         creator_root_pub: [0x22; 32],
         retain_until_quarter: current_q,
     };
-    at_current.validate_retention(now_2026, None, 44).unwrap();
+    at_current
+        .validate_retention(now_2026, None, 44, true)
+        .unwrap();
 
-    // Boundary: current_q - 1 (already expired) is rejected
+    // Boundary: current_q - 1 (already expired) is rejected for genesis
     let just_expired = HmnnAnchorParams {
         network_id: [0x11; 32],
         creator_root_pub: [0x22; 32],
         retain_until_quarter: current_q - 1,
     };
     assert_eq!(
-        just_expired.validate_retention(now_2026, None, 44),
+        just_expired.validate_retention(now_2026, None, 44, true),
         Err(HmnnWireError::InvalidRetention(
             "retain_until_quarter is already expired"
         ))
@@ -445,19 +447,19 @@ fn proto_retention_rejects_expired_quarter() {
         retain_until_quarter: encode_quarter(2020, 1).unwrap(),
     };
     assert_eq!(
-        old_expired.validate_retention(now_2026, None, 44),
+        old_expired.validate_retention(now_2026, None, 44, true),
         Err(HmnnWireError::InvalidRetention(
             "retain_until_quarter is already expired"
         ))
     );
 
-    // Boundary: exact max_q is valid, max_q + 1 fails
+    // Boundary: exact max_q is valid, max_q + 1 fails for genesis
     let at_max = HmnnAnchorParams {
         network_id: [0x11; 32],
         creator_root_pub: [0x22; 32],
         retain_until_quarter: max_q,
     };
-    at_max.validate_retention(now_2026, None, 8).unwrap();
+    at_max.validate_retention(now_2026, None, 8, true).unwrap();
 
     let over_max = HmnnAnchorParams {
         network_id: [0x11; 32],
@@ -465,9 +467,46 @@ fn proto_retention_rejects_expired_quarter() {
         retain_until_quarter: max_q + 1,
     };
     assert_eq!(
-        over_max.validate_retention(now_2026, None, 8),
+        over_max.validate_retention(now_2026, None, 8, true),
         Err(HmnnWireError::InvalidRetention(
             "retain_until_quarter exceeds retention horizon cap"
+        ))
+    );
+
+    // Non-genesis (depth >= 1): honors 30-day post-quarter purge grace and does not retroactively apply lowered cell_max_quarters
+    let q3_2026 = encode_quarter(2026, 3).unwrap();
+    let q3_purge_at = humoco_proto::bucket_purge_after_secs(q3_2026).unwrap();
+    let q3_params = HmnnAnchorParams {
+        network_id: [0x11; 32],
+        creator_root_pub: [0x22; 32],
+        retain_until_quarter: q3_2026,
+    };
+    // 1 second before purge deadline: accepted for depth >= 1, rejected for genesis
+    q3_params
+        .validate_retention(q3_purge_at - 1, None, 44, false)
+        .unwrap();
+    assert_eq!(
+        q3_params.validate_retention(q3_purge_at - 1, None, 44, true),
+        Err(HmnnWireError::InvalidRetention(
+            "retain_until_quarter is already expired"
+        ))
+    );
+    // Exact purge deadline: rejected for depth >= 1
+    assert_eq!(
+        q3_params.validate_retention(q3_purge_at, None, 44, false),
+        Err(HmnnWireError::InvalidRetention(
+            "retain_until_quarter is already expired"
+        ))
+    );
+    // Already-anchored voucher exceeding a lowered cell_max_quarters still spends at depth >= 1
+    over_max
+        .validate_retention(now_2026, None, 8, false)
+        .unwrap();
+    // Invalid pre-2020 timestamp fails closed even for depth >= 1
+    assert_eq!(
+        q3_params.validate_retention(0, None, 44, false),
+        Err(HmnnWireError::InvalidRetention(
+            "invalid current UTC timestamp"
         ))
     );
 
@@ -479,11 +518,11 @@ fn proto_retention_rejects_expired_quarter() {
     };
     let covered_ms = ymd_first_utc_secs(2027, 6).unwrap() * 1000;
     valid_future
-        .validate_retention(now_2026, Some(covered_ms), 44)
+        .validate_retention(now_2026, Some(covered_ms), 44, true)
         .unwrap();
     let uncovered_ms = ymd_first_utc_secs(2030, 1).unwrap() * 1000;
     assert_eq!(
-        valid_future.validate_retention(now_2026, Some(uncovered_ms), 44),
+        valid_future.validate_retention(now_2026, Some(uncovered_ms), 44, true),
         Err(HmnnWireError::InvalidRetention(
             "retain_until_quarter does not cover voucher deletable_at"
         ))

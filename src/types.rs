@@ -200,6 +200,7 @@ impl LockReceiptKind {
 /// **Architectural Invariant (ADR-001):** Transport-agnostic lock attestation primitive shared
 /// across Sync-Locks and intended for reuse by any future HMNN backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LockReceipt {
     /// Outcome (`first_write` or `conflict_seen`).
     pub kind: LockReceiptKind,
@@ -260,6 +261,7 @@ impl LockReceipt {
 
 /// Irrefutable proof that a single server issued conflicting `FirstWrite` receipts on the same slot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EquivocationProof {
     /// First signed `FirstWrite` receipt from the equivocating server.
     pub receipt_a: LockReceipt,
@@ -322,5 +324,54 @@ mod tests {
         // Bincode roundtrip
         let bin = bincode::serialize(&some_w).unwrap();
         assert_eq!(bincode::deserialize::<OptHexWrap>(&bin).unwrap(), some_w);
+    }
+
+    #[test]
+    fn test_lock_receipt_denies_unknown_fields() {
+        let receipt = LockReceipt {
+            kind: LockReceiptKind::FirstWrite,
+            lock_pub: [0x11; 32],
+            bucket: [0x22; 32],
+            slot: [0x33; 32],
+            child_lock: [0x44; 32],
+            entry_hash: [0x55; 32],
+            retain_until_quarter: 8100,
+            write_seq: 1,
+            bucket_head: [0x66; 32],
+            recipient_nonce: [0x77; 32],
+            sig: [0x88; 64],
+        };
+        let mut val = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LockReceipt>(val.clone()).unwrap(),
+            receipt
+        );
+        val.as_object_mut()
+            .unwrap()
+            .insert("extra".to_string(), serde_json::json!(true));
+        let err = serde_json::from_value::<LockReceipt>(val).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `extra`"),
+            "unexpected error: {err}"
+        );
+
+        let eq = EquivocationProof {
+            receipt_a: receipt.clone(),
+            receipt_b: receipt,
+        };
+        let mut eq_val = serde_json::to_value(&eq).unwrap();
+        assert_eq!(
+            serde_json::from_value::<EquivocationProof>(eq_val.clone()).unwrap(),
+            eq
+        );
+        eq_val
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_string(), serde_json::json!(true));
+        let eq_err = serde_json::from_value::<EquivocationProof>(eq_val).unwrap_err();
+        assert!(
+            eq_err.to_string().contains("unknown field `extra`"),
+            "unexpected error: {eq_err}"
+        );
     }
 }

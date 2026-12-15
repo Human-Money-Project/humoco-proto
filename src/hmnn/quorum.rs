@@ -70,13 +70,20 @@ impl HmnnAnchorParams {
     }
 
     /// Validates retention bounds against `now_utc_secs`, optional `voucher_deletable_at_ms`, and `cell_max_quarters`.
+    ///
+    /// - `is_genesis == true` (`depth == 0`): enforces `current_q <= retain_until_quarter <= current_q + cap`.
+    /// - `is_genesis == false` (`depth >= 1`): honors the 30-day post-quarter purge grace (`now_utc_secs < bucket_purge_after_secs`)
+    ///   and does not retroactively enforce `cell_max_quarters` on already-anchored vouchers.
     pub fn validate_retention(
         &self,
         now_utc_secs: u64,
         voucher_deletable_at_ms: Option<u64>,
         cell_max_quarters: u16,
+        is_genesis: bool,
     ) -> Result<(), HmnnWireError> {
         decode_quarter(self.retain_until_quarter)
+            .map_err(|_| HmnnWireError::InvalidRetention("invalid retain_until_quarter"))?;
+        let purge_after_secs = crate::bucket_purge_after_secs(self.retain_until_quarter)
             .map_err(|_| HmnnWireError::InvalidRetention("invalid retain_until_quarter"))?;
         let now_ms = now_utc_secs
             .checked_mul(1_000)
@@ -84,20 +91,24 @@ impl HmnnAnchorParams {
         let current_q = quarter_of_timestamp_ms(now_ms).ok_or(HmnnWireError::InvalidRetention(
             "invalid current UTC timestamp",
         ))?;
-        let cap = MAX_HMNN_RETENTION_QUARTERS.min(cell_max_quarters);
-        let max_q = current_q
-            .checked_add(cap)
-            .ok_or(HmnnWireError::InvalidRetention("quarter cap overflow"))?;
-        let _ = crate::bucket_purge_after_secs(self.retain_until_quarter)
-            .map_err(|_| HmnnWireError::InvalidRetention("invalid retain_until_quarter"))?;
-        if self.retain_until_quarter < current_q {
+        if is_genesis {
+            let cap = MAX_HMNN_RETENTION_QUARTERS.min(cell_max_quarters);
+            let max_q = current_q
+                .checked_add(cap)
+                .ok_or(HmnnWireError::InvalidRetention("quarter cap overflow"))?;
+            if self.retain_until_quarter < current_q {
+                return Err(HmnnWireError::InvalidRetention(
+                    "retain_until_quarter is already expired",
+                ));
+            }
+            if self.retain_until_quarter > max_q {
+                return Err(HmnnWireError::InvalidRetention(
+                    "retain_until_quarter exceeds retention horizon cap",
+                ));
+            }
+        } else if now_utc_secs >= purge_after_secs {
             return Err(HmnnWireError::InvalidRetention(
                 "retain_until_quarter is already expired",
-            ));
-        }
-        if self.retain_until_quarter > max_q {
-            return Err(HmnnWireError::InvalidRetention(
-                "retain_until_quarter exceeds retention horizon cap",
             ));
         }
         if let Some(del_ms) = voucher_deletable_at_ms {
