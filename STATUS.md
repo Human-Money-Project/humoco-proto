@@ -4,7 +4,7 @@
 **Last Updated:** 2026-12-15
 
 ## Overview
-Canonical wire formats, SHA-256 / HMAC-SHA256 / SHA3-256 / Ed25519 domain separators, quarterly retention utilities, and `#![forbid(unsafe_code)]` zero-trust Sync-Lock verifiers shared across `human-money-core`, `humoco-sync`, and transitively `human-money-app` (prefix-free `did:key` protocol, `SST V5`, `701B` `LockEntry`, static pubkey-pinned single-server `N = 1` `AnchorManifest` without committees).
+Canonical wire formats, SHA-256 / HMAC-SHA256 / SHA3-256 / Ed25519 domain separators, quarterly retention utilities, and `#![forbid(unsafe_code)]` zero-trust verifiers shared across `human-money-core`, `humoco-sync`, `human-money-node` (Phase-2 `src/hmnn/`), and transitively `human-money-app` (prefix-free `did:key` protocol, `SST V5`, `701B` `LockEntry`, static pubkey-pinned single-server `N = 1` `AnchorManifest` without committees, plus additive HMNN v2+ cell/stamp wire kernel).
 
 ## Task Progress
 
