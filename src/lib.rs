@@ -7,6 +7,7 @@
 
 pub mod causal;
 pub mod crypto;
+pub mod hmnn;
 pub mod manifest;
 pub mod retention;
 pub mod types;
