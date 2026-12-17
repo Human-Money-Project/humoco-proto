@@ -12,12 +12,12 @@ pub const HMC_TX_AUTH_V5_DOMAIN: &[u8] = b"HMC_TX_AUTH_V5";
 /// Sentinel placeholder string denoting the absence of a Shared-Signature Trap.
 pub const TRAP_NONE_PLACEHOLDER: &str = "none";
 
-/// Domain tag for HMAC-SHA256 derivation of an unlinkable per-anchor migration seed (`SPEC.md` §6.3).
-pub const ANCHOR_MIG_SEED_DOMAIN: &[u8] = b"HUMOCO_ANCHOR_MIG_SEED_V1:";
+/// Domain tag for HMAC-SHA256 derivation of an unlinkable per-anchor root key seed (`SPEC.md` §6.3).
+pub const ANCHOR_ROOT_SEED_DOMAIN: &[u8] = b"HUMOCO_ANCHOR_ROOT_SEED_V1:";
 
 /// Domain tag (26 bytes with trailing NUL) for canonical `anchor_id` computation (`SPEC.md` §6.3).
 ///
-/// **Architectural Invariant (ADR-001):** Sync-Lock committees bind `Voucher.layer2_anchor` under
+/// **Architectural Invariant (ADR-001):** Sync-Locks bind `Voucher.layer2_anchor` under
 /// this domain tag. Future L2 backends (e.g., HMNN) mint distinct domain tags mapped into the same
 /// opaque `Voucher.layer2_anchor` without altering Layer-1 schemas or `AnchorManifest`.
 pub const ANCHOR_MANIFEST_DOMAIN: &[u8] = b"HUMOCO_ANCHOR_MANIFEST_V1\0";
@@ -64,54 +64,18 @@ pub const BUCKET_STEP_DOMAIN: &[u8] = b"HUMOCO_BUCKET_STEP_V1";
 /// Domain tag for server-signed `LockReceipt` digests (`SPEC.md` §6.6).
 pub const LOCK_RECEIPT_DOMAIN: &[u8] = b"HUMOCO_LOCK_RECEIPT_V1";
 
-/// Domain tag for `MigrationProposal` core digests (`SPEC.md` §6.10, Concept §5.4).
-pub const MIGRATION_PROPOSAL_DOMAIN: &[u8] = b"HUMOCO_MIGRATION_PROP_V1";
-
-/// Domain tag for authority `MigrationVeto` digests (`SPEC.md` §6.10, Concept §5.4).
-pub const MIGRATION_VETO_DOMAIN: &[u8] = b"HUMOCO_MIGRATION_VETO_V1";
-
-/// Domain tag for signed `CreatorHeartbeat` liveness proofs (`SPEC.md` §6.10, Concept §5.4).
-pub const CREATOR_HEARTBEAT_DOMAIN: &[u8] = b"HUMOCO_CREATOR_HB_V1";
-
-/// Domain tag for server-signed `FreezeSnapshot` manifests (`SPEC.md` §6.10).
-pub const FREEZE_SNAPSHOT_DOMAIN: &[u8] = b"HUMOCO_FREEZE_SNAP_V1";
-
-/// Domain tag for deterministic bucket content hashing inside `FreezeSnapshot` (`SPEC.md` §6.10).
-pub const FREEZE_STATE_DOMAIN: &[u8] = b"HUMOCO_FREEZE_STATE_V1";
-
-/// Domain tag for deterministic imported-state commitments in `ImportAck` / `MigrationCert`.
-pub const IMPORT_UNION_STATE_DOMAIN: &[u8] = b"HUMOCO_IMPORT_STATE_V1";
-
-/// Domain tag for target-server `ImportAck` receipts (`SPEC.md` §6.10).
-pub const IMPORT_ACK_DOMAIN: &[u8] = b"HUMOCO_IMPORT_ACK_V1";
-
-/// Domain tag for old-quorum `MigrationCert` commit signatures (`SPEC.md` §6.10).
-pub const MIGRATION_CERT_DOMAIN: &[u8] = b"HUMOCO_MIGRATION_CERT_V1";
-
 /// Default baseline proof-of-work difficulty in leading zero bits for `POST ?lock` (`0` = off).
 pub const DEFAULT_LOCK_POW_BASE_BITS: u32 = 0;
 
 /// Hard upper bound on flat lock proof-of-work difficulty in leading zero bits.
 pub const MAX_LOCK_POW_BITS: u32 = 16;
 
-/// Maximum age in seconds for an un-proposed pre-freeze (`1800 s` = 30 min, Concept §5.4 / `LÜCKE-04c`).
-pub const PRE_PROPOSAL_FREEZE_TTL_SECS: u64 = 1_800;
-
-/// Mandatory proposal timelock in seconds allowing authority vetoes (`72 h`, Concept §5.4).
-pub const PROPOSAL_TIMELOCK_SECS: u64 = 72 * 3_600;
-
-/// Creator inactivity duration in seconds before co-signers may initiate rotation (`30 d`).
-pub const CREATOR_INACTIVITY_TAKEOVER_SECS: u64 = 30 * 86_400;
-
-/// Hard upper bound on `migration_chain` length to prevent unbounded manifest verification DoS.
-pub const MAX_MIGRATION_CHAIN_LEN: usize = 64;
-
 type HmacSha256 = Hmac<Sha256>;
 
-/// Derives an unlinkable 32-byte migration key seed for a specific anchor set (`SPEC.md` §6.3).
+/// Derives an unlinkable 32-byte root key seed for a specific anchor set (`SPEC.md` §6.3).
 ///
-/// Computed as `HMAC-SHA256(key = master_seed, msg = b"HUMOCO_ANCHOR_MIG_SEED_V1:" || anchor_nonce)`.
-pub fn derive_anchor_mig_seed(
+/// Computed as `HMAC-SHA256(key = master_seed, msg = b"HUMOCO_ANCHOR_ROOT_SEED_V1:" || anchor_nonce)`.
+pub fn derive_anchor_root_seed(
     master_seed: &[u8],
     anchor_nonce: &[u8],
 ) -> Result<[u8; 32], &'static str> {
@@ -119,7 +83,7 @@ pub fn derive_anchor_mig_seed(
         return Err("master_seed and anchor_nonce must not be empty");
     }
     let mut mac = HmacSha256::new_from_slice(master_seed).map_err(|_| "invalid HMAC key length")?;
-    mac.update(ANCHOR_MIG_SEED_DOMAIN);
+    mac.update(ANCHOR_ROOT_SEED_DOMAIN);
     mac.update(anchor_nonce);
     let result = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
@@ -162,15 +126,19 @@ pub fn derive_slot_file_id(slot: &[u8; 32], lock_pub: &[u8; 32]) -> [u8; 32] {
 
 /// Derives the 32-byte XChaCha20-Poly1305 AEAD key for a per-hop encrypted payload (`SPEC.md` §6.4).
 ///
-/// `SHA-256(b"HUMOCO_HOP_AEAD_KEY_V1" || anchor_id || ds_tag || sender_pubkey)`
+/// Mixes in the private L1 `voucher_secret` (`init.prev_hash`, never transmitted to L2 servers)
+/// so sync servers and passive bucket observers cannot derive AEAD keys from public lock metadata:
+/// `SHA-256(b"HUMOCO_HOP_AEAD_KEY_V1" || anchor_id || voucher_secret || ds_tag || sender_pubkey)`
 pub fn derive_hop_aead_key(
     anchor_id: &[u8; 32],
+    voucher_secret: &[u8; 32],
     ds_tag: &[u8; 32],
     sender_pubkey: &[u8; 32],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(HOP_AEAD_KEY_DOMAIN);
     hasher.update(anchor_id);
+    hasher.update(voucher_secret);
     hasher.update(ds_tag);
     hasher.update(sender_pubkey);
     hasher.finalize().into()
@@ -533,11 +501,14 @@ mod tests {
     }
 
     #[test]
-    fn test_mig_seed_and_slot_bucket_file_separation() {
-        let seed_a = derive_anchor_mig_seed(b"master-secret", b"nonce-1").unwrap();
-        let seed_b = derive_anchor_mig_seed(b"master-secret", b"nonce-2").unwrap();
+    fn test_root_seed_and_slot_bucket_file_separation() {
+        let seed_a = derive_anchor_root_seed(b"master-secret", b"nonce-1").unwrap();
+        let seed_b = derive_anchor_root_seed(b"master-secret", b"nonce-2").unwrap();
         assert_ne!(seed_a, seed_b);
-        assert!(derive_anchor_mig_seed(b"", b"nonce-1").is_err());
+        assert_eq!(
+            derive_anchor_root_seed(b"", b"nonce-1"),
+            Err("master_seed and anchor_nonce must not be empty")
+        );
 
         let anchor = [0x11; 32];
         let ds_tag = [0x22; 32];
@@ -624,17 +595,21 @@ mod tests {
     #[test]
     fn test_hop_aead_nonce_and_aad_layout() {
         let anchor = [1u8; 32];
+        let voucher_secret = [7u8; 32];
         let ds_tag = [2u8; 32];
         let sender = [3u8; 32];
         let child = [4u8; 32];
         let l2_sig = [5u8; 64];
         let slot = derive_slot(&anchor, &ds_tag);
 
-        let k1 = derive_hop_aead_key(&anchor, &ds_tag, &sender);
+        let k1 = derive_hop_aead_key(&anchor, &voucher_secret, &ds_tag, &sender);
         let n1 = derive_hop_aead_nonce(&anchor, &ds_tag, &child, &l2_sig);
         let aad = derive_hop_aead_aad(&slot, &child, &sender);
 
-        assert_eq!(k1, derive_hop_aead_key(&anchor, &ds_tag, &sender));
+        assert_eq!(
+            k1,
+            derive_hop_aead_key(&anchor, &voucher_secret, &ds_tag, &sender)
+        );
         assert_eq!(n1, derive_hop_aead_nonce(&anchor, &ds_tag, &child, &l2_sig));
         assert_ne!(
             n1,
@@ -643,5 +618,55 @@ mod tests {
         assert_eq!(&aad[..32], &slot);
         assert_eq!(&aad[32..64], &child);
         assert_eq!(&aad[64..96], &sender);
+    }
+
+    #[test]
+    fn test_hop_aead_key_zk_oracle_requires_l1_voucher_secret() {
+        // Server-View ZK Oracle: an honest or adversarial L2 server observing the full
+        // wire LockEntry knows anchor_id, ds_tag, and sender_pubkey, but NEVER sees L1 voucher_secret.
+        let anchor = [0x11u8; 32];
+        let ds_tag = [0x22u8; 32];
+        let sender = [0x33u8; 32];
+        let secret_a = [0x44u8; 32];
+        let mut secret_b = secret_a;
+        secret_b[0] ^= 0x01;
+
+        let key_a = derive_hop_aead_key(&anchor, &secret_a, &ds_tag, &sender);
+        let key_b = derive_hop_aead_key(&anchor, &secret_b, &ds_tag, &sender);
+        assert_ne!(
+            key_a, key_b,
+            "Changing private L1 voucher_secret must rotate AEAD key even for identical server view"
+        );
+
+        // Domain and every input field must independently commit to the derived key.
+        let mut anchor_flip = anchor;
+        anchor_flip[31] ^= 0x80;
+        let mut tag_flip = ds_tag;
+        tag_flip[15] ^= 0x01;
+        let mut sender_flip = sender;
+        sender_flip[0] ^= 0x01;
+
+        assert_ne!(
+            key_a,
+            derive_hop_aead_key(&anchor_flip, &secret_a, &ds_tag, &sender)
+        );
+        assert_ne!(
+            key_a,
+            derive_hop_aead_key(&anchor, &secret_a, &tag_flip, &sender)
+        );
+        assert_ne!(
+            key_a,
+            derive_hop_aead_key(&anchor, &secret_a, &ds_tag, &sender_flip)
+        );
+
+        // Exact SHA-256 layout cross-check matching SPEC §6.4 domain order.
+        let mut manual = Sha256::new();
+        manual.update(b"HUMOCO_HOP_AEAD_KEY_V1");
+        manual.update(anchor);
+        manual.update(secret_a);
+        manual.update(ds_tag);
+        manual.update(sender);
+        let expected: [u8; 32] = manual.finalize().into();
+        assert_eq!(key_a, expected);
     }
 }

@@ -1,12 +1,8 @@
 //! Canonical wire protocol types and data transfer objects for HuMoCo Sync Locks (`SPEC.md` §6).
 
 use crate::crypto::{verify_ed25519_strict, LOCK_RECEIPT_DOMAIN};
-use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-/// Maximum number of lock servers permitted in a voucher's `LockCommittee` (`SPEC.md` §6.3).
-pub const MAX_COMMITTEE_SIZE: usize = 5;
 
 /// Canonical JSON `"error"` code returned with HTTP `422` when a spend at depth >= 1 lacks its parent entry.
 pub const LOCK_ERR_MISSING_PARENT: &str = "missing_parent";
@@ -129,41 +125,6 @@ pub mod serde_hex_64 {
     }
 }
 
-/// Custom serializer/deserializer for `Vec<[u8; 32]>`: hex strings in JSON, `[u8; 32]` sequence in binary.
-pub mod serde_hex_vec_32 {
-    use super::decode_hex_fixed;
-    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
-
-    /// Serializes a `Vec<[u8; 32]>` as lowercase hex strings in JSON or `[u8; 32]` entries in binary.
-    pub fn serialize<S>(items: &Vec<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        if serializer.is_human_readable() {
-            let hexes: Vec<String> = items.iter().map(hex::encode).collect();
-            hexes.serialize(serializer)
-        } else {
-            items.serialize(serializer)
-        }
-    }
-
-    /// Deserializes a `Vec<[u8; 32]>` from lowercase hex strings in JSON or `[u8; 32]` entries in binary.
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<[u8; 32]>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        if deserializer.is_human_readable() {
-            let hexes = Vec::<String>::deserialize(deserializer)?;
-            hexes
-                .iter()
-                .map(|s| decode_hex_fixed::<32>(s).map_err(D::Error::custom))
-                .collect()
-        } else {
-            Vec::<[u8; 32]>::deserialize(deserializer)
-        }
-    }
-}
-
 /// Custom serializer/deserializer for `Option<[u8; 32]>` using `serde_hex_32` on `Some`.
 pub mod serde_hex_opt_32 {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -214,69 +175,6 @@ pub mod serde_hex_opt_64 {
     }
 }
 
-/// Voucher-pinned Sync Lock committee replacing legacy global node shard counts (`SPEC.md` §6.3).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LockCommittee {
-    /// Ordered list of distinct committee server `lock_pub` Ed25519 keys (`1 <= N <= 5`).
-    #[serde(with = "serde_hex_vec_32")]
-    pub members: Vec<LockPubKey>,
-    /// Required quorum size `Q` (`1 <= Q <= N` and `2 * Q > N`).
-    pub threshold: u8,
-}
-
-impl LockCommittee {
-    /// Validates committee bounds, strict majority quorum invariant (`2 * Q > N`),
-    /// key distinctness, and valid Ed25519 encoding of every member key.
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let n = self.members.len();
-        if n == 0 || n > MAX_COMMITTEE_SIZE {
-            return Err("committee size must be between 1 and 5");
-        }
-        let q = usize::from(self.threshold);
-        if q == 0 || q > n {
-            return Err("committee threshold out of bounds");
-        }
-        if 2 * q <= n {
-            return Err("committee threshold must satisfy 2 * threshold > members.len()");
-        }
-        for (i, pk) in self.members.iter().enumerate() {
-            if VerifyingKey::from_bytes(pk).is_err() {
-                return Err("committee member has invalid Ed25519 key");
-            }
-            if self.members[..i].contains(pk) {
-                return Err("duplicate committee member");
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns `true` iff `lock_pub` is a member of this committee.
-    pub fn contains(&self, lock_pub: &LockPubKey) -> bool {
-        self.members.contains(lock_pub)
-    }
-
-    /// Minimum number of trusted server `FirstWrite` receipts required for a `Green` verdict
-    /// (`N - Q + 1`, Concept §5.3).
-    pub fn needed_trusted(&self) -> usize {
-        self.members
-            .len()
-            .saturating_sub(usize::from(self.threshold))
-            .saturating_add(1)
-    }
-
-    /// Maximum number of Byzantine committee servers tolerated without quorum split (`2Q - N - 1`).
-    pub fn byzantine_tolerance(&self) -> usize {
-        (2 * usize::from(self.threshold)).saturating_sub(self.members.len() + 1)
-    }
-
-    /// Maximum number of offline/crashed committee servers while retaining quorum availability (`N - Q`).
-    pub fn crash_tolerance(&self) -> usize {
-        self.members
-            .len()
-            .saturating_sub(usize::from(self.threshold))
-    }
-}
-
 /// Receipt outcome tag signed by a Sync Lock server (`SPEC.md` §6.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,8 +220,6 @@ pub struct LockReceipt {
     pub entry_hash: [u8; 32],
     /// Encoded bucket retention quarter bound at bucket creation (`YYYY-QN`).
     pub retain_until_quarter: u16,
-    /// AnchorManifest revision active when the server issued this receipt (`>= 1`).
-    pub manifest_revision: u64,
     /// Server bucket sequence counter (`>= 1` after first committed slot).
     pub write_seq: u64,
     /// Bucket hash-chain tip at the time this receipt was issued.
@@ -338,7 +234,7 @@ pub struct LockReceipt {
 }
 
 impl LockReceipt {
-    /// Computes the canonical 265-byte preimage SHA-256 digest signed in `sig` (`SPEC.md` §6.6.2).
+    /// Computes the canonical 257-byte preimage SHA-256 digest signed in `sig` (`SPEC.md` §6.6.2).
     pub fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(LOCK_RECEIPT_DOMAIN);
@@ -349,7 +245,6 @@ impl LockReceipt {
         hasher.update(self.child_lock);
         hasher.update(self.entry_hash);
         hasher.update(self.retain_until_quarter.to_le_bytes());
-        hasher.update(self.manifest_revision.to_le_bytes());
         hasher.update(self.write_seq.to_le_bytes());
         hasher.update(self.bucket_head);
         hasher.update(self.recipient_nonce);
@@ -361,19 +256,6 @@ impl LockReceipt {
         let digest = self.digest();
         verify_ed25519_strict(&self.lock_pub, &digest, &self.sig)
     }
-}
-
-/// Set of `Q` matching `FirstWrite` receipts proving an offline-portable hop lock (`SPEC.md` / Concept §4.4).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuorumCertificate {
-    /// Canonical set-wide slot covered by this certificate.
-    #[serde(with = "serde_hex_32")]
-    pub slot: [u8; 32],
-    /// Locked transaction ID (`tx.t_id`) committed at `slot`.
-    #[serde(with = "serde_hex_32")]
-    pub child_lock: [u8; 32],
-    /// Distinct committee `FirstWrite` receipts binding `(slot, child_lock)`.
-    pub receipts: Vec<LockReceipt>,
 }
 
 /// Irrefutable proof that a single server issued conflicting `FirstWrite` receipts on the same slot.
@@ -389,11 +271,11 @@ pub struct EquivocationProof {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckoutVerdict {
-    /// Quorum reached AND at least `N - Q + 1` receipts come from merchant-trusted servers.
+    /// Valid `FirstWrite` receipt from the pinned trusted server with matching `entry_hash` and covered retention.
     Green,
-    /// Insufficient trusted quorum or missing availability/retention guarantee; manual trust decision only.
+    /// Server unreachable, untrusted/revoked, wrong retention quarter, or uncorroborated untrusted conflict; manual trust decision only.
     Yellow,
-    /// Double-spend conflict (`ConflictSeen` / equivocation) or failed retention policy (`init.deletable_at`).
+    /// Trusted server conflict (`ConflictSeen` / mismatched `FirstWrite`), server self-equivocation, or failed retention policy (`init.deletable_at`).
     Red,
 }
 
@@ -431,7 +313,11 @@ mod tests {
 
         // Uppercase rejected on deserialize too
         let upper_json = format!(r#"{{"anchor":"{}"}}"#, "AB".repeat(32));
-        assert!(serde_json::from_str::<OptHexWrap>(&upper_json).is_err());
+        let err = serde_json::from_str::<OptHexWrap>(&upper_json).unwrap_err();
+        assert!(
+            err.to_string().contains("hex must be lowercase"),
+            "unexpected error: {err}"
+        );
 
         // Bincode roundtrip
         let bin = bincode::serialize(&some_w).unwrap();
