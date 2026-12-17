@@ -25,7 +25,7 @@ pub struct ChildAllowanceOutcome {
 /// - `0..=12` quarters (`<= 3y`): `1`
 /// - `13..=24` quarters (`<= 6y`): `2`
 /// - `25..=36` quarters (`<= 9y`): `3`
-/// - `37..=44` quarters (`> 9y..=11y`): `4`
+/// - `37..=48` quarters (`> 9y..=12y`): `4`
 pub fn duration_factor_raw(
     retain_until_quarter: u16,
     now_quarter: u16,
