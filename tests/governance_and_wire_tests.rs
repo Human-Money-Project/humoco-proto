@@ -891,10 +891,40 @@ fn proto_verify_roster_chain_and_manifest_overlap_and_server_id_symmetry() {
 
     // Non-monotonic epoch must be rejected
     assert_eq!(
-        verify_roster_chain(&r0, &[r1.clone(), r1]),
+        verify_roster_chain(&r0, &[r1.clone(), r1.clone()]),
         Err(HmnnWireError::InvalidRoster(
             "non-monotonic roster_chain epoch_id"
         ))
+    );
+
+    // 0-day SwapGovKey & voluntary exit (notice_published_at == 0) must pass verify_roster_chain
+    let swap_sk = det_key(202);
+    let swap_pub = swap_sk.verifying_key().to_bytes();
+    let mut r2 = r1.clone();
+    r2.epoch_id = 2;
+    r2.prev_roster_hash = r1.roster_hash().unwrap();
+    r2.issued_at = now + 120;
+    r2.roster_valid_until = r2.issued_at + ROSTER_MAX_VALIDITY_SECS;
+    r2.notice_published_at = 0;
+    r2.operators[0].gov_pub = swap_pub;
+    r2.operators.remove(6);
+    r2.operators.sort_by(|a, b| a.gov_pub.cmp(&b.gov_pub));
+    let d2 = r2.roster_hash().unwrap();
+    let sigs2: Vec<(usize, [u8; 64])> = (0..5)
+        .map(|i| (i, gov_sks[i].sign(&d2).to_bytes()))
+        .collect();
+    r2.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(7, sigs2).unwrap();
+    assert_eq!(
+        verify_roster_chain(&r0, &[r1.clone(), r2.clone()]).unwrap(),
+        r2
+    );
+
+    // Corrupted quorum signature in chain must be rejected
+    let mut bad_r2 = r2;
+    bad_r2.gov_quorum_sigs.sigs[0][0] ^= 0xFF;
+    assert_eq!(
+        verify_roster_chain(&r0, &[r1, bad_r2]),
+        Err(HmnnWireError::InvalidSignature)
     );
 
     // OnboardingManifest overlap key valid in until_month, rejected in until_month + 1

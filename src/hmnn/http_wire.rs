@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+/// Canonical binary quorum lock submission route (`POST /v1/lock/quorum`, `SPEC.md` §6.3).
+pub const ROUTE_LOCK_QUORUM: &str = "/v1/lock/quorum";
+
 /// Single item inside `LockBatchRequest` (`SPEC.md` §6.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockBatchItem {
@@ -916,6 +919,9 @@ pub struct OnboardingResponse {
     pub genesis: CellGenesis,
     /// Active cell committee checkpoint.
     pub active_roster: RosterCheckpoint,
+    /// Verifiable checkpoint chain from epoch `0` up to `active_roster`.
+    #[serde(default)]
+    pub roster_chain: Vec<RosterCheckpoint>,
     /// Latest assembled `2/3` `RosterHeartbeat` if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_heartbeat: Option<RosterHeartbeat>,
@@ -1155,6 +1161,9 @@ pub struct StampClaimResponse {
     pub auth_token: String,
     /// Credited units (`balance`).
     pub initial_units: u64,
+    /// Units currently escrowed for initial roaming passes.
+    #[serde(default)]
+    pub escrowed_units: u64,
     /// Initial server-pinned failover `RoamingPass`es (`0..=2`).
     #[serde(default)]
     pub roaming_passes: Vec<RoamingPass>,
@@ -1280,6 +1289,9 @@ pub struct HmnnErrorBody {
     /// Optional remaining pass units (set on `409 roaming_seq_mismatch`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_units: Option<u32>,
+    /// Optional client-signed highest `RoamingDebitReceipt` proving current server sequence (`409 roaming_seq_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_debit_receipt: Option<RoamingDebitReceipt>,
 }
 
 /// Validates a `StampPurpose` and `weight_class` pair from raw JSON integers.

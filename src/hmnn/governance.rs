@@ -432,15 +432,7 @@ impl RosterCheckpoint {
         self.gov_quorum_sigs.verify(&pubkeys, &digest)
     }
 
-    /// Verifies transition `Roster_E -> Roster_{E+1}` enforcing churn caps, notice windows,
-    /// `SwapGovKey`, voluntary/equivocation `0d` removals, and `prev` `>= Q(K)` cold quorum sigs (`SPEC.md` §3.3).
-    pub fn verify_transition(
-        &self,
-        prev: &RosterCheckpoint,
-        valid_equivocations: &[HmnnEquivocationProof],
-        voluntary_exits: &[[u8; 32]],
-        swaps: &[SwapGovKey],
-    ) -> Result<(), HmnnWireError> {
+    fn verify_chain_link_header(&self, prev: &RosterCheckpoint) -> Result<(), HmnnWireError> {
         self.validate_body()?;
         if self.network_id != prev.network_id {
             return Err(HmnnWireError::InvalidRoster("network_id mismatch"));
@@ -465,6 +457,32 @@ impl RosterCheckpoint {
                 "Draining cell cannot revert to Active",
             ));
         }
+        Ok(())
+    }
+
+    fn verify_quorum_sigs_from(&self, prev: &RosterCheckpoint) -> Result<(), HmnnWireError> {
+        let digest = self.roster_hash()?;
+        let prev_gov_pubs = prev.gov_pubkeys();
+        self.gov_quorum_sigs.verify(&prev_gov_pubs, &digest)
+    }
+
+    /// Verifies structural validity, consecutive chaining, monotonic `min_cert_seq`,
+    /// non-reversion from `Draining`, and `prev` cold quorum signatures (`SPEC.md` §3.2).
+    pub fn verify_chain_link(&self, prev: &RosterCheckpoint) -> Result<(), HmnnWireError> {
+        self.verify_chain_link_header(prev)?;
+        self.verify_quorum_sigs_from(prev)
+    }
+
+    /// Verifies transition `Roster_E -> Roster_{E+1}` enforcing churn caps, notice windows,
+    /// `SwapGovKey`, voluntary/equivocation `0d` removals, and `prev` `>= Q(K)` cold quorum sigs (`SPEC.md` §3.3).
+    pub fn verify_transition(
+        &self,
+        prev: &RosterCheckpoint,
+        valid_equivocations: &[HmnnEquivocationProof],
+        voluntary_exits: &[[u8; 32]],
+        swaps: &[SwapGovKey],
+    ) -> Result<(), HmnnWireError> {
+        self.verify_chain_link_header(prev)?;
 
         let prev_govs: BTreeSet<[u8; 32]> = prev.operators.iter().map(|o| o.gov_pub).collect();
         let next_govs: BTreeSet<[u8; 32]> = self.operators.iter().map(|o| o.gov_pub).collect();
@@ -566,9 +584,7 @@ impl RosterCheckpoint {
             ));
         }
 
-        let digest = self.roster_hash()?;
-        let prev_gov_pubs = prev.gov_pubkeys();
-        self.gov_quorum_sigs.verify(&prev_gov_pubs, &digest)
+        self.verify_quorum_sigs_from(prev)
     }
 
     /// Encodes full `RosterCheckpoint` including `gov_quorum_sigs`.
@@ -710,7 +726,7 @@ pub fn verify_roster_chain(
                 "non-monotonic roster_chain epoch_id",
             ));
         }
-        next.verify_transition(&current, &[], &[], &[])?;
+        next.verify_chain_link(&current)?;
         current = next.clone();
     }
     Ok(current)

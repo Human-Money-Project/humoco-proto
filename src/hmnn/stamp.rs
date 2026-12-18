@@ -164,6 +164,62 @@ impl DelegationCert {
         Ok(())
     }
 
+    /// Fail-closed pre-Round-2 verification for stamp requests (`server_id`, epoch month window,
+    /// optional `home_cell_id` binding, cross-cell `CREATE` prohibition, optional `expected_server_id`,
+    /// and cold `root_pub` or valid `prev_root_pub` overlap signature).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_for_stamp_request(
+        &self,
+        root_pub: &[u8; 32],
+        prev_root_pub: Option<([u8; 32], u16)>,
+        home_cell_id: Option<&[u8; 32]>,
+        target_cell_id: &[u8; 32],
+        purpose: StampPurpose,
+        epoch_month: u16,
+        expected_server_id: Option<u16>,
+        now_utc_secs: u64,
+    ) -> Result<(), HmnnWireError> {
+        self.validate_fields()?;
+        if !is_valid_stamp_epoch_month(epoch_month, now_utc_secs) {
+            return Err(HmnnWireError::InvalidStamp(
+                "requested epoch_month is outside current/grace UTC stamp window",
+            ));
+        }
+        if epoch_month < self.valid_from_month || epoch_month > self.valid_until_month {
+            return Err(HmnnWireError::InvalidStamp(
+                "DelegationCert is not valid for requested epoch_month",
+            ));
+        }
+        if let Some(home) = home_cell_id {
+            if self.issuer_cell_id != *home {
+                return Err(HmnnWireError::InvalidStamp(
+                    "DelegationCert issuer_cell_id mismatches home cell",
+                ));
+            }
+        }
+        if purpose == StampPurpose::Create && self.issuer_cell_id != *target_cell_id {
+            return Err(HmnnWireError::InvalidStamp(
+                "CREATE stamp must originate from target home cell",
+            ));
+        }
+        if let Some(expected) = expected_server_id {
+            if self.server_id != expected {
+                return Err(HmnnWireError::InvalidStamp(
+                    "DelegationCert server_id mismatches expected server_id",
+                ));
+            }
+        }
+        let sig_ok = self.verify_with_root_key(root_pub).is_ok()
+            || prev_root_pub.is_some_and(|(prev_pub, until_month)| {
+                self.valid_until_month <= until_month
+                    && self.verify_with_root_key(&prev_pub).is_ok()
+            });
+        if !sig_ok {
+            return Err(HmnnWireError::InvalidSignature);
+        }
+        Ok(())
+    }
+
     /// Encodes the exact 141-byte packed format.
     pub fn to_bytes(&self) -> Result<[u8; DELEGATION_CERT_LEN], HmnnWireError> {
         let body = self.body_bytes()?;
@@ -783,8 +839,195 @@ impl StampAttachment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hmnn::{encode_epoch_month, ymd_first_utc_secs};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
+
+    #[test]
+    fn delegation_cert_verify_for_stamp_request_enforces_cross_cell_and_bounds() {
+        let root_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let root_pub = root_sk.verifying_key().to_bytes();
+        let prev_sk = SigningKey::from_bytes(&[8u8; 32]);
+        let prev_pub = prev_sk.verifying_key().to_bytes();
+        let home_cell = [0x11; 32];
+        let target_cell = [0x22; 32];
+        let now = ymd_first_utc_secs(2026, 10).unwrap() + 10 * 86_400;
+        let oct = encode_epoch_month(2026, 10).unwrap();
+        let base_sk = Scalar::from(42u64);
+        let base_pub = (base_sk * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+
+        let cert =
+            DelegationCert::create_signed(home_cell, 2, 1, oct, oct + 2, 2_500, base_pub, &root_sk)
+                .unwrap();
+
+        // Cross-cell POSTAGE is allowed
+        assert_eq!(
+            cert.verify_for_stamp_request(
+                &root_pub,
+                None,
+                Some(&home_cell),
+                &target_cell,
+                StampPurpose::Postage,
+                oct,
+                Some(2),
+                now,
+            ),
+            Ok(())
+        );
+
+        // Cross-cell CREATE is forbidden
+        assert_eq!(
+            cert.verify_for_stamp_request(
+                &root_pub,
+                None,
+                Some(&home_cell),
+                &target_cell,
+                StampPurpose::Create,
+                oct,
+                Some(2),
+                now,
+            ),
+            Err(HmnnWireError::InvalidStamp(
+                "CREATE stamp must originate from target home cell"
+            ))
+        );
+
+        // Wrong expected_server_id rejected
+        assert_eq!(
+            cert.verify_for_stamp_request(
+                &root_pub,
+                None,
+                Some(&home_cell),
+                &home_cell,
+                StampPurpose::Create,
+                oct,
+                Some(1),
+                now,
+            ),
+            Err(HmnnWireError::InvalidStamp(
+                "DelegationCert server_id mismatches expected server_id"
+            ))
+        );
+
+        // Expired month rejected
+        assert_eq!(
+            cert.verify_for_stamp_request(
+                &root_pub,
+                None,
+                Some(&home_cell),
+                &home_cell,
+                StampPurpose::Create,
+                oct + 3,
+                Some(2),
+                now,
+            ),
+            Err(HmnnWireError::InvalidStamp(
+                "requested epoch_month is outside current/grace UTC stamp window"
+            ))
+        );
+
+        // Overlap prev_root_pub accepted iff cert.valid_until_month <= until_month
+        let prev_cert =
+            DelegationCert::create_signed(home_cell, 2, 1, oct, oct + 2, 2_500, base_pub, &prev_sk)
+                .unwrap();
+        assert_eq!(
+            prev_cert.verify_for_stamp_request(
+                &root_pub,
+                Some((prev_pub, oct + 2)),
+                Some(&home_cell),
+                &home_cell,
+                StampPurpose::Postage,
+                oct,
+                None,
+                now,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            prev_cert.verify_for_stamp_request(
+                &root_pub,
+                Some((prev_pub, oct + 1)),
+                Some(&home_cell),
+                &home_cell,
+                StampPurpose::Postage,
+                oct,
+                None,
+                now,
+            ),
+            Err(HmnnWireError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn delegation_cert_verify_for_stamp_request_enforces_month_boundaries() {
+        let root_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let root_pub = root_sk.verifying_key().to_bytes();
+        let home_cell = [0x11; 32];
+        let now = ymd_first_utc_secs(2026, 10).unwrap() + 10 * 86_400;
+        let oct = encode_epoch_month(2026, 10).unwrap();
+        let base_pub = (Scalar::from(42u64) * RISTRETTO_BASEPOINT_POINT)
+            .compress()
+            .to_bytes();
+
+        let next_month_cert = DelegationCert::create_signed(
+            home_cell,
+            2,
+            1,
+            oct + 1,
+            oct + 2,
+            2_500,
+            base_pub,
+            &root_sk,
+        )
+        .unwrap();
+        assert_eq!(
+            next_month_cert.verify_for_stamp_request(
+                &root_pub,
+                None,
+                Some(&home_cell),
+                &home_cell,
+                StampPurpose::Postage,
+                oct,
+                None,
+                now,
+            ),
+            Err(HmnnWireError::InvalidStamp(
+                "DelegationCert is not valid for requested epoch_month"
+            ))
+        );
+
+        let single_month_cert =
+            DelegationCert::create_signed(home_cell, 2, 1, oct, oct, 2_500, base_pub, &root_sk)
+                .unwrap();
+        assert_eq!(
+            single_month_cert.verify_for_stamp_request(
+                &root_pub,
+                None,
+                Some(&home_cell),
+                &home_cell,
+                StampPurpose::Postage,
+                oct,
+                None,
+                now,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            single_month_cert.verify_for_stamp_request(
+                &root_pub,
+                None,
+                Some(&home_cell),
+                &home_cell,
+                StampPurpose::Postage,
+                oct + 1,
+                None,
+                ymd_first_utc_secs(2026, 11).unwrap() + 86_400,
+            ),
+            Err(HmnnWireError::InvalidStamp(
+                "DelegationCert is not valid for requested epoch_month"
+            ))
+        );
+    }
 
     #[test]
     fn delegation_cert_rejects_server_id_zero_and_all_four_challenges_checked() {
