@@ -53,8 +53,8 @@ pub const PEER_NONCE_TTL_SECS: u64 = 120;
 /// Extra safety margin (`1d`) added to `RETENTION_PURGE_GRACE_SECS` (`30d`) for physical purge.
 pub const PURGE_CLOCK_SKEW_SECS: u64 = 86_400;
 
-/// Maximum HMNN retention horizon in quarters (`44` = 11 years: 10y max voucher + 1y rounding/buffer).
-pub const MAX_HMNN_RETENTION_QUARTERS: u16 = 44;
+/// Maximum HMNN retention horizon in quarters (`48` = 12 years: 10y max voucher + 1y rounding + 6m L2 retention + 2q clock-skew buffer).
+pub const MAX_HMNN_RETENTION_QUARTERS: u16 = 48;
 
 /// Minimum configurable cell-level retention cap in quarters.
 pub const MIN_CELL_RETENTION_QUARTERS: u16 = 4;

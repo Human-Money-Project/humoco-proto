@@ -205,7 +205,7 @@ pub struct RosterCheckpoint {
     pub prev_root_stamp_pub: Option<([u8; 32], u16)>,
     /// Monotonic minimum accepted `DelegationCert.cert_seq` (`0d` emergency issuing-server kill).
     pub min_cert_seq: u32,
-    /// Cell-specific retention horizon cap (`4..=44` quarters).
+    /// Cell-specific retention horizon cap (`4..=48` quarters).
     pub max_retention_quarters: u16,
     /// Latest finalized `EpochFrozenSnapshot` root (`[0; 32]` at epoch 0).
     #[serde(with = "serde_hex_32")]
@@ -275,7 +275,7 @@ impl RosterCheckpoint {
             .contains(&self.max_retention_quarters)
         {
             return Err(HmnnWireError::InvalidRetention(
-                "max_retention_quarters out of 4..=44 range",
+                "max_retention_quarters out of 4..=48 range",
             ));
         }
         if self.operators.is_empty() || self.operators.len() > MAX_CELL_OPERATORS {
