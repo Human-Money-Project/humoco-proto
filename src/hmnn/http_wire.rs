@@ -9,11 +9,14 @@ use crate::hmnn::constants::{
 };
 use crate::hmnn::error::HmnnWireError;
 use crate::hmnn::governance::{
-    CellMode, FederationDirectory, HotKeyRevocation, LockDelegation, RosterCheckpoint,
+    CellGenesis, CellMode, FederationDirectory, HotKeyRevocation, LockDelegation, RosterCheckpoint,
     RosterHeartbeat,
 };
 use crate::hmnn::quorum::{CommitQc, HmnnAnchorParams, HmnnEquivocationProof, HmnnShardReceipt};
-use crate::hmnn::snapshot::VmRollbackStamp;
+use crate::hmnn::roaming::{
+    OnboardingManifest, RoamingDebitReceipt, RoamingPass, RoamingPassVoidReceipt,
+};
+use crate::hmnn::snapshot::{SlotStampOrigin, VmRollbackStamp};
 use crate::hmnn::stamp::{StampAttachment, StampPurpose};
 use crate::{serde_hex_32, serde_hex_64, verify_ed25519_strict, LockEntry, LOCK_ENTRY_WIRE_LEN};
 use ed25519_dalek::{Signer, SigningKey};
@@ -499,6 +502,8 @@ pub struct DeltaRecord {
     pub initial_allowance: u8,
     /// Deterministic `branch_allowance` stored at commit.
     pub branch_allowance: u8,
+    /// Compact Zero-PII stamp attribution (`WP-2.5`).
+    pub stamp_origin: SlotStampOrigin,
     /// Preserved `StampAttachment` for unfinalized stamped entries.
     pub stamp_attachment: Option<StampAttachment>,
     /// Attached `CommitQc` once finalized.
@@ -553,6 +558,7 @@ impl DeltaPageResponse {
             );
             w.write_u8(rec.initial_allowance);
             w.write_u8(rec.branch_allowance);
+            rec.stamp_origin.encode_into(&mut w);
             match &rec.stamp_attachment {
                 Some(st) => {
                     w.write_u8(1);
@@ -605,6 +611,7 @@ impl DeltaPageResponse {
             }
             let initial_allowance = r.read_u8()?;
             let branch_allowance = r.read_u8()?;
+            let stamp_origin = SlotStampOrigin::decode_from(&mut r)?;
             let stamp_attachment = if r.read_bool_u8()? {
                 Some(StampAttachment::decode_from(&mut r)?)
             } else {
@@ -623,6 +630,7 @@ impl DeltaPageResponse {
                 lock_entry,
                 initial_allowance,
                 branch_allowance,
+                stamp_origin,
                 stamp_attachment,
                 commit_qc,
             });
@@ -653,6 +661,8 @@ pub struct SnapshotSlotRecord {
     pub branch_allowance: u8,
     /// Stored `path_split_count`.
     pub path_split_count: u8,
+    /// Compact Zero-PII stamp attribution (`WP-2.5`).
+    pub stamp_origin: SlotStampOrigin,
     /// Primary `LockEntry`.
     pub entry_a: LockEntry,
     /// Secondary `LockEntry` iff `Conflict` or `DualQcLocked`.
@@ -697,6 +707,7 @@ impl SnapshotPageResponse {
             w.write_u8(rec.state as u8);
             w.write_u8(rec.branch_allowance);
             w.write_u8(rec.path_split_count);
+            rec.stamp_origin.encode_into(&mut w);
             w.write_fixed(
                 &rec.entry_a
                     .to_wire_bytes()
@@ -762,6 +773,7 @@ impl SnapshotPageResponse {
             let state = WireSlotStateTag::from_u8(r.read_u8()?)?;
             let branch_allowance = r.read_u8()?;
             let path_split_count = r.read_u8()?;
+            let stamp_origin = SlotStampOrigin::decode_from(&mut r)?;
             let entry_a = LockEntry::from_wire_bytes(&r.read_fixed::<LOCK_ENTRY_WIRE_LEN>()?)
                 .map_err(HmnnWireError::InvalidLockEntry)?;
             let entry_b = if r.read_bool_u8()? {
@@ -784,6 +796,7 @@ impl SnapshotPageResponse {
                 state,
                 branch_allowance,
                 path_split_count,
+                stamp_origin,
                 entry_a,
                 entry_b,
                 commit_qc,
@@ -889,26 +902,75 @@ pub struct DirectoryResponse {
     pub directory: FederationDirectory,
 }
 
+/// Multi-federation directory bundle (`GET /v1/directory`, `WP-2.1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiDirectoryResponse {
+    /// Subscribed verified federation directories (filtered if `?federation_id=<hex>` is set).
+    pub directories: Vec<DirectoryResponse>,
+}
+
+/// Signed onboarding manifest bundle returned by `GET /v1/onboarding` (`WP-2.4` / `WP-2.5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingResponse {
+    /// Immutable `CellGenesis` binding `network_id`.
+    pub genesis: CellGenesis,
+    /// Active cell committee checkpoint.
+    pub active_roster: RosterCheckpoint,
+    /// Latest assembled `2/3` `RosterHeartbeat` if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_heartbeat: Option<RosterHeartbeat>,
+    /// Cold-signed `OnboardingManifest` authorizing stamp issuers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<OnboardingManifest>,
+}
+
+/// Step-1 `EpochFrozenSnapshot` cutover intent broadcast via `POST /v1/peer/pulse`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreezeIntent {
+    /// Snapshot epoch to freeze (`== active_snapshot_epoch`).
+    pub epoch_id: u32,
+    /// Agreed UTC cutover timestamp (seconds) from which `snapshot_quarter` is derived.
+    pub freeze_utc_secs: u64,
+}
+
 /// Request/response payload for `POST /v1/peer/pulse`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerPulsePayload {
     /// Sender's hot `lock_pub`.
     #[serde(with = "serde_hex_32")]
     pub sender_lock_pub: [u8; 32],
-    /// Sender's current active `epoch_id`.
+    /// Sender's current active `RosterCheckpoint` `epoch_id`.
     pub epoch_id: u32,
+    /// Sender's current active snapshot write epoch (`active_snapshot_epoch`).
+    #[serde(default)]
+    pub snapshot_epoch_id: u32,
     /// Sender's VM-rollback stamp (`H5`).
     pub vm_stamp: VmRollbackStamp,
     /// Optional top-of-hour `RosterHeartbeat` partial signature `(bucket_ts, sig)`.
     pub heartbeat_partial: Option<HeartbeatPartialSig>,
     /// Optional `EpochFrozenSnapshot` partial signature.
     pub snapshot_partial: Option<SnapshotPartialSig>,
+    /// Optional Step-1 freeze cutover intent (`epoch_id`, `freeze_utc_secs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_intent: Option<FreezeIntent>,
     /// Instant push of `HotKeyRevocation`s.
     pub hot_key_revocations: Vec<HotKeyRevocation>,
     /// Instant push of `HmnnEquivocationProof`s.
     pub equivocation_proofs: Vec<HmnnEquivocationProof>,
     /// Known highest VM stamps observed for peers (`peer_lock_pub -> VmRollbackStamp`).
     pub observed_peer_stamps: Vec<ObservedPeerStamp>,
+    /// Intra-cell sync digest hints for pending `GovernanceProposal`s (`WP-2.2`).
+    #[serde(default)]
+    pub proposal_hashes: Vec<[u8; 32]>,
+    /// Intra-cell sync hints for subscribed federations `(federation_id, dir_seq)` (`WP-2.2`).
+    #[serde(default)]
+    pub federation_dir_seqs: Vec<([u8; 32], u64)>,
+    /// Intra-cell sync hints for verified host relocations (`WP-2.2`).
+    #[serde(default)]
+    pub relocation_hashes: Vec<[u8; 32]>,
+    /// Intra-cell digest of active GCRA policy / custom partner rates (`WP-2.2`).
+    #[serde(default, with = "serde_hex_32")]
+    pub custom_rates_digest: [u8; 32],
 }
 
 /// Single-operator partial signature for `RosterHeartbeat`.
@@ -1004,11 +1066,32 @@ pub struct GovernanceProposal {
 /// Serde-friendly wrapper around `SwapGovKey`.
 pub type SwapGovKeyWrapper = crate::hmnn::governance::SwapGovKey;
 
+/// Authorization credential presented to `/v1/stamp/challenge` and `/v1/stamp/issue` (`WP-2.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StampAuth {
+    /// Standard member / prepaid account token on the home issuing server.
+    AccountToken {
+        /// Bearer member or prepaid token.
+        auth_token: String,
+    },
+    /// Server-pinned offline/failover `RoamingPass` redeemed on a sibling issuing server.
+    RoamingPass {
+        /// Origin server's cold-signed `143B` `RoamingIssuerCert` encoded as hex.
+        origin_roam_cert_hex: String,
+        /// Server-pinned `RoamingPass` signed by origin server.
+        pass: Box<RoamingPass>,
+        /// `None` in Round 1 (`/challenge`), `Some(RoamingDebitReceipt)` in Round 2 (`/issue`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        debit: Option<Box<RoamingDebitReceipt>>,
+    },
+}
+
 /// Request for `POST /v1/stamp/challenge` (Round 1 of home blind stamp issuance).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StampChallengeRequest {
-    /// Typ A/B/C member or prepaid token.
-    pub auth_token: String,
+    /// Account token or pinned `RoamingPass`.
+    pub auth: StampAuth,
     /// `0 = POSTAGE` or `1 = CREATE`.
     pub purpose: u8,
     /// UTC `epoch_month`.
@@ -1031,8 +1114,8 @@ pub struct StampChallengeResponse {
 /// Request for `POST /v1/stamp/issue` (`SPEC.md` §6.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StampIssueRequest {
-    /// Typ A/B/C member or prepaid token.
-    pub auth_token: String,
+    /// Account token or pinned `RoamingPass` carrying monotonic `RoamingDebitReceipt`.
+    pub auth: StampAuth,
     /// `0 = POSTAGE` or `1 = CREATE`.
     pub purpose: u8,
     /// UTC `epoch_month`.
@@ -1052,6 +1135,126 @@ pub struct StampIssueResponse {
     pub blind_sig: String,
 }
 
+/// 1-Scan invite claim request (`POST /v1/stamp/claim`, `WP-2.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StampClaimRequest {
+    /// Invite/prepaid claim code scanned from QR / deep link.
+    pub claim_code: String,
+    /// Optional target sibling `server_id`s to pin initial failover passes to.
+    #[serde(default)]
+    pub roaming_targets: Vec<u16>,
+    /// Ephemeral per-pass `holder_pub` keys corresponding 1:1 to `roaming_targets`.
+    #[serde(default)]
+    pub holder_pubs: Vec<[u8; 32]>,
+}
+
+/// 1-Scan invite claim response (`POST /v1/stamp/claim`, `WP-2.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StampClaimResponse {
+    /// Issued persistent account token.
+    pub auth_token: String,
+    /// Credited units (`balance`).
+    pub initial_units: u64,
+    /// Initial server-pinned failover `RoamingPass`es (`0..=2`).
+    #[serde(default)]
+    pub roaming_passes: Vec<RoamingPass>,
+    /// Origin server's `143B` `RoamingIssuerCert` hex when passes were minted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_roam_cert_hex: Option<String>,
+    /// Optional top-up web URL for member replenishment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topup_url: Option<String>,
+}
+
+/// Account quota & silent roaming pass refresh request (`POST /v1/stamp/quota`, `WP-2.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StampQuotaRequest {
+    /// Member account token.
+    pub auth_token: String,
+    /// Optional target sibling `server_id`s for silent renewal (e.g. from UTC day 25).
+    #[serde(default)]
+    pub roaming_targets: Vec<u16>,
+    /// Matching ephemeral `holder_pub` keys for requested renewals.
+    #[serde(default)]
+    pub holder_pubs: Vec<[u8; 32]>,
+}
+
+/// Account quota & silent roaming pass refresh response (`POST /v1/stamp/quota`, `WP-2.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StampQuotaResponse {
+    /// Free spendable quota (`balance`).
+    pub total_available_units: i64,
+    /// Currently escrowed units backing active roaming passes.
+    pub escrowed_units: u64,
+    /// Negative overdraft units awaiting replenishment.
+    pub overdraft_debt_units: u64,
+    /// Active `IssuerCertBundle` `valid_until_month`.
+    pub cert_valid_until_month: u16,
+    /// Optional `Next` `IssuerCertBundle` `valid_until_month` if already staged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cert_valid_until_month: Option<u16>,
+    /// Optional top-up web URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topup_url: Option<String>,
+    /// Automatically renewed passes (for current or next month from day 25).
+    #[serde(default)]
+    pub roaming_passes: Vec<RoamingPass>,
+    /// Matching `143B` `RoamingIssuerCert` hex for `roaming_passes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_roam_cert_hex: Option<String>,
+}
+
+/// Explicit request to mint a pinned `RoamingPass` (`POST /v1/stamp/roaming/mint`, `WP-2.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoamingMintRequest {
+    /// Member account token on origin server #1.
+    pub auth_token: String,
+    /// Pinned sibling target server ID (`!= origin_server_id`).
+    pub target_server_id: u16,
+    /// Requested pass unit limit (`1..=4096`).
+    pub max_units: u32,
+    /// Purpose mask (`0x01 = POSTAGE`, `0x02 = CREATE`, `0x03 = BOTH`).
+    pub allowed_purpose_mask: u8,
+    /// Client-generated ephemeral `holder_pub`.
+    #[serde(with = "serde_hex_32")]
+    pub holder_pub: [u8; 32],
+    /// Optional target month (defaults to current UTC month; allowed for next month from day 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_month: Option<u16>,
+}
+
+/// Response from `POST /v1/stamp/roaming/mint`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoamingMintResponse {
+    /// Minted server-pinned `RoamingPass`.
+    pub pass: RoamingPass,
+    /// Hex-encoded `143B` `RoamingIssuerCert` of the origin server.
+    pub origin_roam_cert_hex: String,
+    /// `true` if backed by Escrow; `false` if covered by small-account overdraft frame.
+    pub escrowed: bool,
+}
+
+/// Request to void an unused/partial pass on target server #2 (`POST /v1/stamp/roaming/void`, `WP-2.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoamingVoidRequest {
+    /// Origin server #1's `143B` `RoamingIssuerCert` hex.
+    pub origin_roam_cert_hex: String,
+    /// Full `RoamingPass` being voided.
+    pub pass: RoamingPass,
+    /// Client signature with `holder_sk` over `SHA-256("HUMOCO_ROAM_VOID_V1" || pass_id || target_server_id_le)`.
+    #[serde(with = "serde_hex_64")]
+    pub holder_sig: [u8; 64],
+}
+
+/// Response from `POST /v1/stamp/roaming/void` returning both receipt and #2's cert (`WP-2.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoamingVoidResponse {
+    /// Signed `RoamingPassVoidReceipt` from target server #2.
+    pub void_receipt: RoamingPassVoidReceipt,
+    /// Target server #2's `143B` `RoamingIssuerCert` hex for immediate verification on #1.
+    pub target_roam_cert_hex: String,
+}
+
 /// Standard JSON error payload (`SPEC.md` §6.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HmnnErrorBody {
@@ -1068,6 +1271,15 @@ pub struct HmnnErrorBody {
     /// Optional competing conflict entry encoded as hex.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_entry_hex: Option<String>,
+    /// Optional last known debit sequence (set on `409 roaming_seq_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_debit_seq: Option<u32>,
+    /// Optional last cumulative spent units (set on `409 roaming_seq_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cumulative_spent: Option<u32>,
+    /// Optional remaining pass units (set on `409 roaming_seq_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_units: Option<u32>,
 }
 
 /// Validates a `StampPurpose` and `weight_class` pair from raw JSON integers.

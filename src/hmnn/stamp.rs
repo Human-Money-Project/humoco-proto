@@ -84,6 +84,11 @@ impl DelegationCert {
         if self.version != 1 {
             return Err(HmnnWireError::UnsupportedVersion(u16::from(self.version)));
         }
+        if self.server_id == 0 {
+            return Err(HmnnWireError::InvalidStamp(
+                "DelegationCert server_id must be >= 1",
+            ));
+        }
         if self.valid_from_month > self.valid_until_month {
             return Err(HmnnWireError::InvalidStamp(
                 "DelegationCert valid_from_month > valid_until_month",
@@ -553,11 +558,15 @@ pub fn issuer_sign_blinded_clause<R: RngCore + CryptoRng>(
     x_attr: &Scalar,
     req: &BlindedClauseRequest,
 ) -> Result<BlindedClauseResponse, HmnnWireError> {
+    let mut parsed = [Scalar::ZERO; 4];
+    for (i, c_bytes) in req.challenges.iter().enumerate() {
+        let c_opt: Option<Scalar> = Scalar::from_canonical_bytes(*c_bytes).into();
+        parsed[i] = c_opt.ok_or(HmnnWireError::InvalidStamp(
+            "non-canonical blinded challenge scalar",
+        ))?;
+    }
     let b = (rng.next_u32() % 4) as usize;
-    let c_opt: Option<Scalar> = Scalar::from_canonical_bytes(req.challenges[b]).into();
-    let c_b = c_opt.ok_or(HmnnWireError::InvalidStamp(
-        "non-canonical blinded challenge scalar",
-    ))?;
+    let c_b = parsed[b];
     let s_b = session.nonces[b] + c_b * x_attr;
     Ok(BlindedClauseResponse {
         clause_idx: b as u8,
@@ -685,7 +694,8 @@ impl StampAttachment {
     }
 
     /// Full fail-closed verification of `StampAttachment` against directory metadata,
-    /// UTC `+7d`/`+24h` month grace, `min_cert_seq`, tweaked `P_attr`, and `cell_stamp` over `H`.
+    /// UTC `+7d`/`+24h` month grace, `min_cert_seq`, `revoked_servers`, `prev_root_stamp_pub` overlap,
+    /// tweaked `P_attr`, and `cell_stamp` over `H`.
     pub fn verify(
         &self,
         target_cell_id: &[u8; 32],
@@ -693,9 +703,9 @@ impl StampAttachment {
         issuer_entry: &AlliedCellEntry,
         now_utc_secs: u64,
     ) -> Result<(), HmnnWireError> {
-        if issuer_entry.status != CellStatus::Active {
+        if issuer_entry.status == CellStatus::Revoked {
             return Err(HmnnWireError::InvalidStamp(
-                "issuing cell is not ACTIVE in FederationDirectory",
+                "issuing cell is REVOKED in FederationDirectory",
             ));
         }
         if self.cert.issuer_cell_id != issuer_entry.cell_id {
@@ -718,6 +728,15 @@ impl StampAttachment {
                 "DelegationCert cert_seq revoked below min_cert_seq",
             ));
         }
+        if issuer_entry
+            .revoked_servers
+            .iter()
+            .any(|&(sid, min_seq)| sid == self.cert.server_id && self.cert.cert_seq < min_seq)
+        {
+            return Err(HmnnWireError::InvalidStamp(
+                "DelegationCert server_id revoked in cell/directory",
+            ));
+        }
         if self.epoch_month < self.cert.valid_from_month
             || self.epoch_month > self.cert.valid_until_month
         {
@@ -730,8 +749,20 @@ impl StampAttachment {
                 "stamp epoch_month outside UTC +7d/+24h grace window",
             ));
         }
-        self.cert
-            .verify_with_root_key(&issuer_entry.root_stamp_pub)?;
+        let cert_sig_ok = self
+            .cert
+            .verify_with_root_key(&issuer_entry.root_stamp_pub)
+            .is_ok()
+            || matches!(
+                issuer_entry.prev_root_stamp_pub,
+                Some((prev_pub, until_month))
+                    if self.cert.valid_until_month <= until_month
+                        && self.cert.verify_with_root_key(&prev_pub).is_ok()
+            );
+        if !cert_sig_ok {
+            self.cert
+                .verify_with_root_key(&issuer_entry.root_stamp_pub)?;
+        }
         let p_attr = derive_tweaked_pubkey(
             &self.cert.server_base_pub,
             self.purpose,
@@ -746,5 +777,53 @@ impl StampAttachment {
             self.weight_class,
         );
         verify_cell_stamp(p_attr, &msg_h, &self.cell_stamp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+
+    #[test]
+    fn delegation_cert_rejects_server_id_zero_and_all_four_challenges_checked() {
+        let root_sk = SigningKey::from_bytes(&[7u8; 32]);
+        let base_sk = Scalar::from(42u64);
+        let base_pub = (base_sk * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+
+        let err = DelegationCert::create_signed(
+            [0x11; 32],
+            0,
+            1,
+            80,
+            82,
+            2_500,
+            base_pub,
+            &root_sk,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            HmnnWireError::InvalidStamp("DelegationCert server_id must be >= 1")
+        );
+
+        let mut rng = StdRng::seed_from_u64(0x1234);
+        let p_attr = derive_tweaked_pubkey(&base_pub, StampPurpose::Postage, 80, 4).unwrap();
+        let x_attr = derive_tweaked_secret(&base_sk, StampPurpose::Postage, 80, 4);
+        let msg_h = [0xAA; 32];
+
+        for bad_idx in 0..4 {
+            let (commitments, nonces) =
+                issuer_start_blind_session(&mut rng, StampPurpose::Postage, 80, 4);
+            let (mut req, _) =
+                client_blind_message(&mut rng, &commitments, p_attr, msg_h).unwrap();
+            req.challenges[bad_idx] = [0xFFu8; 32]; // non-canonical scalar
+            let sign_err = issuer_sign_blinded_clause(&mut rng, nonces, &x_attr, &req).unwrap_err();
+            assert_eq!(
+                sign_err,
+                HmnnWireError::InvalidStamp("non-canonical blinded challenge scalar")
+            );
+        }
     }
 }

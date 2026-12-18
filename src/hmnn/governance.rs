@@ -3,12 +3,15 @@
 
 use crate::hmnn::codec::{validate_canonical_str, validate_operator_url, Reader, Writer};
 use crate::hmnn::constants::{
-    churn_cap, FED_CELL_ENTRY_LEN, HEARTBEAT_INTERVAL_SECS, HMNN_DIR_V1_DOMAIN,
-    HMNN_ENDORSE_V1_DOMAIN, HMNN_EQUIVOCATION_PROOF_LEN, HMNN_GENESIS_V1_DOMAIN,
-    HMNN_HEARTBEAT_V1_DOMAIN, HMNN_HOT_REVOKE_V1_DOMAIN, HMNN_KEY_SUITE_ED25519,
-    HMNN_PROTOCOL_VERSION, HMNN_ROSTER_V1_DOMAIN, HMNN_SWAP_GOV_V1_DOMAIN, LIVE_CLOCK_SKEW_SECS,
-    MAX_CELL_NAME_LEN, MAX_CELL_OPERATORS, MAX_DIRECTORY_BYTES, MAX_HMNN_RETENTION_QUARTERS,
-    MIN_CELL_RETENTION_QUARTERS, REMOVAL_NOTICE_WINDOW_SECS, ROSTER_MAX_VALIDITY_SECS,
+    churn_cap, quorum_threshold, DEFAULT_CELL_DAILY_OWN_CAP, HEARTBEAT_INTERVAL_SECS,
+    HMNN_DIR_V1_DOMAIN, HMNN_ENDORSE_V1_DOMAIN, HMNN_EQUIVOCATION_PROOF_LEN,
+    HMNN_FED_ROSTER_V1_DOMAIN, HMNN_GENESIS_V1_DOMAIN, HMNN_HEARTBEAT_V1_DOMAIN,
+    HMNN_HOT_REVOKE_V1_DOMAIN, HMNN_KEY_SUITE_ED25519, HMNN_PROTOCOL_VERSION,
+    HMNN_ROSTER_V1_DOMAIN, HMNN_SWAP_GOV_V1_DOMAIN, LIVE_CLOCK_SKEW_SECS, MAX_CELL_NAME_LEN,
+    MAX_CELL_OPERATORS, MAX_CUSTOM_PARTNER_CAPS, MAX_DIRECTORY_BYTES, MAX_HMNN_RETENTION_QUARTERS,
+    MAX_REVOKED_SERVERS, MIN_CELL_DAILY_OWN_CAP, MIN_CELL_RETENTION_QUARTERS,
+    MIN_CUSTOM_PARTNER_CAP, MIN_FED_CELL_ENTRY_LEN, Q_GLOBAL_DAY, REMOVAL_NOTICE_WINDOW_SECS,
+    ROSTER_MAX_VALIDITY_SECS,
 };
 use crate::hmnn::error::HmnnWireError;
 use crate::hmnn::quorum::{HmnnEquivocationProof, QuorumSigBundle};
@@ -161,6 +164,14 @@ impl SwapGovKey {
     }
 }
 
+fn default_cell_daily_own_cap() -> u64 {
+    DEFAULT_CELL_DAILY_OWN_CAP
+}
+
+fn default_cell_global_foreign_cap() -> u64 {
+    Q_GLOBAL_DAY
+}
+
 /// Verifiable operator committee checkpoint (`Roster_E`, `SPEC.md` §3.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterCheckpoint {
@@ -186,16 +197,34 @@ pub struct RosterCheckpoint {
     pub roster_valid_until: u64,
     /// Public notice publication timestamp (`0` if no non-voluntary/non-equivocation removal).
     pub notice_published_at: u64,
-    /// Static cold root key verifying `DelegationCert`s (`141B`).
+    /// Static cold root key verifying `DelegationCert`s (`141B`) and `RoamingIssuerCert`s (`143B`).
     #[serde(with = "serde_hex_32")]
     pub root_stamp_pub: [u8; 32],
+    /// Optional overlapping previous `root_stamp_pub` and final accepted `epoch_month` during key rotation.
+    #[serde(default)]
+    pub prev_root_stamp_pub: Option<([u8; 32], u16)>,
     /// Monotonic minimum accepted `DelegationCert.cert_seq` (`0d` emergency issuing-server kill).
     pub min_cert_seq: u32,
-    /// Cell-specific retention horizon cap (`4..=48` quarters).
+    /// Cell-specific retention horizon cap (`4..=44` quarters).
     pub max_retention_quarters: u16,
     /// Latest finalized `EpochFrozenSnapshot` root (`[0; 32]` at epoch 0).
     #[serde(with = "serde_hex_32")]
     pub snapshot_root: [u8; 32],
+    /// Cell-wide daily own-issuer GCRA cap (`>= 4_096`, default `50_000` `T(q)` units/day).
+    #[serde(default = "default_cell_daily_own_cap")]
+    pub cell_daily_own_cap: u64,
+    /// Cell-wide daily global foreign-postage GCRA cap (`>= 4_096`, default `50_000` `T(q)` units/day).
+    #[serde(default = "default_cell_global_foreign_cap")]
+    pub cell_global_foreign_cap: u64,
+    /// Roster-governed bilateral partner limits `(cell_id, daily_cap >= 256)` (`<= 64`, sorted ascending).
+    #[serde(default)]
+    pub custom_partner_caps: Vec<([u8; 32], u64)>,
+    /// Surgical K2 per-server full revocations `(server_id >= 1, min_cert_seq)` (`<= 16`, sorted ascending).
+    #[serde(default)]
+    pub revoked_servers: Vec<(u16, u32)>,
+    /// Surgical roaming-origin-only revocations `(server_id >= 1, min_roam_cert_seq)` (`<= 16`, sorted ascending).
+    #[serde(default)]
+    pub revoked_roaming_origins: Vec<(u16, u32)>,
     /// Strictly ascending by `gov_pub`, distinct `lock_pub`, `1..=64`.
     pub operators: Vec<OperatorEntry>,
     /// Cold `>= Q(N_prev)` governance signatures from `Roster_{E-1}` (or self-signed at epoch 0).
@@ -246,11 +275,52 @@ impl RosterCheckpoint {
             .contains(&self.max_retention_quarters)
         {
             return Err(HmnnWireError::InvalidRetention(
-                "max_retention_quarters out of 4..=48 range",
+                "max_retention_quarters out of 4..=44 range",
             ));
         }
         if self.operators.is_empty() || self.operators.len() > MAX_CELL_OPERATORS {
             return Err(HmnnWireError::InvalidCommitteeSize(self.operators.len()));
+        }
+        if self.cell_daily_own_cap < MIN_CELL_DAILY_OWN_CAP {
+            return Err(HmnnWireError::InvalidRoster(
+                "cell_daily_own_cap below MIN_CELL_DAILY_OWN_CAP (4096)",
+            ));
+        }
+        if self.cell_global_foreign_cap < MIN_CELL_DAILY_OWN_CAP {
+            return Err(HmnnWireError::InvalidRoster(
+                "cell_global_foreign_cap below MIN_CELL_DAILY_OWN_CAP (4096)",
+            ));
+        }
+        if self.custom_partner_caps.len() > MAX_CUSTOM_PARTNER_CAPS {
+            return Err(HmnnWireError::InvalidRoster(
+                "custom_partner_caps exceeds 64",
+            ));
+        }
+        for (i, &(cid, cap)) in self.custom_partner_caps.iter().enumerate() {
+            if cap < MIN_CUSTOM_PARTNER_CAP {
+                return Err(HmnnWireError::InvalidRoster(
+                    "custom_partner_caps entry below MIN_CUSTOM_PARTNER_CAP (256)",
+                ));
+            }
+            if i > 0 && cid <= self.custom_partner_caps[i - 1].0 {
+                return Err(HmnnWireError::InvalidRoster(
+                    "custom_partner_caps must be strictly sorted ascending",
+                ));
+            }
+        }
+        for list in [&self.revoked_servers, &self.revoked_roaming_origins] {
+            if list.len() > MAX_REVOKED_SERVERS {
+                return Err(HmnnWireError::InvalidRoster(
+                    "revoked server list exceeds 16",
+                ));
+            }
+            for (i, &(sid, _)) in list.iter().enumerate() {
+                if sid == 0 || (i > 0 && sid <= list[i - 1].0) {
+                    return Err(HmnnWireError::InvalidRoster(
+                        "revoked server IDs must be >= 1 and strictly ascending",
+                    ));
+                }
+            }
         }
 
         let mut lock_pubs = BTreeSet::new();
@@ -288,9 +358,34 @@ impl RosterCheckpoint {
         w.write_u64(self.roster_valid_until);
         w.write_u64(self.notice_published_at);
         w.write_fixed(&self.root_stamp_pub);
+        match self.prev_root_stamp_pub {
+            Some((prev_pub, until_month)) => {
+                w.write_u8(1);
+                w.write_fixed(&prev_pub);
+                w.write_u16(until_month);
+            }
+            None => w.write_u8(0),
+        }
         w.write_u32(self.min_cert_seq);
         w.write_u16(self.max_retention_quarters);
         w.write_fixed(&self.snapshot_root);
+        w.write_u64(self.cell_daily_own_cap);
+        w.write_u64(self.cell_global_foreign_cap);
+        w.write_u8(self.custom_partner_caps.len() as u8);
+        for &(cid, cap) in &self.custom_partner_caps {
+            w.write_fixed(&cid);
+            w.write_u64(cap);
+        }
+        w.write_u8(self.revoked_servers.len() as u8);
+        for &(sid, seq) in &self.revoked_servers {
+            w.write_u16(sid);
+            w.write_u32(seq);
+        }
+        w.write_u8(self.revoked_roaming_origins.len() as u8);
+        for &(sid, seq) in &self.revoked_roaming_origins {
+            w.write_u16(sid);
+            w.write_u32(seq);
+        }
         w.write_u8(self.operators.len() as u8);
         for op in &self.operators {
             op.encode_into(&mut w)?;
@@ -503,9 +598,46 @@ impl RosterCheckpoint {
         let roster_valid_until = reader.read_u64()?;
         let notice_published_at = reader.read_u64()?;
         let root_stamp_pub = reader.read_fixed::<32>()?;
+        let prev_root_stamp_pub = if reader.read_bool_u8()? {
+            Some((reader.read_fixed::<32>()?, reader.read_u16()?))
+        } else {
+            None
+        };
         let min_cert_seq = reader.read_u32()?;
         let max_retention_quarters = reader.read_u16()?;
         let snapshot_root = reader.read_fixed::<32>()?;
+        let cell_daily_own_cap = reader.read_u64()?;
+        let cell_global_foreign_cap = reader.read_u64()?;
+        let partner_cap_count = usize::from(reader.read_u8()?);
+        if partner_cap_count > MAX_CUSTOM_PARTNER_CAPS {
+            return Err(HmnnWireError::InvalidRoster(
+                "custom_partner_caps exceeds 64",
+            ));
+        }
+        let mut custom_partner_caps = Vec::with_capacity(partner_cap_count);
+        for _ in 0..partner_cap_count {
+            custom_partner_caps.push((reader.read_fixed::<32>()?, reader.read_u64()?));
+        }
+        let rev_srv_count = usize::from(reader.read_u8()?);
+        if rev_srv_count > MAX_REVOKED_SERVERS {
+            return Err(HmnnWireError::InvalidRoster(
+                "revoked_servers exceeds 16",
+            ));
+        }
+        let mut revoked_servers = Vec::with_capacity(rev_srv_count);
+        for _ in 0..rev_srv_count {
+            revoked_servers.push((reader.read_u16()?, reader.read_u32()?));
+        }
+        let rev_roam_count = usize::from(reader.read_u8()?);
+        if rev_roam_count > MAX_REVOKED_SERVERS {
+            return Err(HmnnWireError::InvalidRoster(
+                "revoked_roaming_origins exceeds 16",
+            ));
+        }
+        let mut revoked_roaming_origins = Vec::with_capacity(rev_roam_count);
+        for _ in 0..rev_roam_count {
+            revoked_roaming_origins.push((reader.read_u16()?, reader.read_u32()?));
+        }
         let op_count = usize::from(reader.read_u8()?);
         if op_count == 0 || op_count > MAX_CELL_OPERATORS {
             return Err(HmnnWireError::InvalidCommitteeSize(op_count));
@@ -527,9 +659,15 @@ impl RosterCheckpoint {
             roster_valid_until,
             notice_published_at,
             root_stamp_pub,
+            prev_root_stamp_pub,
             min_cert_seq,
             max_retention_quarters,
             snapshot_root,
+            cell_daily_own_cap,
+            cell_global_foreign_cap,
+            custom_partner_caps,
+            revoked_servers,
+            revoked_roaming_origins,
             operators,
             gov_quorum_sigs,
         };
@@ -1139,13 +1277,13 @@ impl CellStatus {
     }
 }
 
-/// Fixed 70-byte allied cell entry in `FederationDirectory` (`SPEC.md` §4.2).
+/// Allied cell entry in `FederationDirectory` (`72..=202` bytes, `SPEC.md` §4.2 + `WP-2.3`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlliedCellEntry {
     /// Unique cell identifier (`network_id`).
     #[serde(with = "serde_hex_32")]
     pub cell_id: [u8; 32],
-    /// Static cold Ed25519 key verifying `DelegationCert`s (`141B`).
+    /// Static cold Ed25519 key verifying `DelegationCert`s (`141B`) and `RoamingIssuerCert`s (`143B`).
     #[serde(with = "serde_hex_32")]
     pub root_stamp_pub: [u8; 32],
     /// Cell status (`0 = Revoked`, `1 = Active`, `2 = Throttled`).
@@ -1154,41 +1292,249 @@ pub struct AlliedCellEntry {
     pub tier_flags: u8,
     /// Monotonic minimum accepted `DelegationCert.cert_seq` (`0d` emergency kill).
     pub min_cert_seq: u32,
+    /// Optional overlapping previous `root_stamp_pub` and final accepted `epoch_month`.
+    #[serde(default)]
+    pub prev_root_stamp_pub: Option<([u8; 32], u16)>,
+    /// Surgical per-server revocations `(server_id >= 1, min_cert_seq)` (`<= 16`, sorted ascending).
+    #[serde(default)]
+    pub revoked_servers: Vec<(u16, u32)>,
 }
 
 impl AlliedCellEntry {
-    /// Encodes the exact 70-byte packed layout.
-    pub fn to_bytes(&self) -> [u8; FED_CELL_ENTRY_LEN] {
-        let mut out = [0u8; FED_CELL_ENTRY_LEN];
-        out[0..32].copy_from_slice(&self.cell_id);
-        out[32..64].copy_from_slice(&self.root_stamp_pub);
-        out[64] = self.status as u8;
-        out[65] = self.tier_flags;
-        out[66..70].copy_from_slice(&self.min_cert_seq.to_le_bytes());
-        out
-    }
-
-    /// Strictly decodes 70 bytes into `AlliedCellEntry`.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, HmnnWireError> {
-        if bytes.len() != FED_CELL_ENTRY_LEN {
+    /// Validates per-server revocation list bounds and strict ordering.
+    pub fn validate(&self) -> Result<(), HmnnWireError> {
+        if self.revoked_servers.len() > MAX_REVOKED_SERVERS {
             return Err(HmnnWireError::InvalidDirectory(
-                "AlliedCellEntry must be 70 bytes",
+                "AlliedCellEntry revoked_servers exceeds 16",
             ));
         }
-        let mut cell_id = [0u8; 32];
-        cell_id.copy_from_slice(&bytes[0..32]);
-        let mut root_stamp_pub = [0u8; 32];
-        root_stamp_pub.copy_from_slice(&bytes[32..64]);
-        let status = CellStatus::from_u8(bytes[64])?;
-        let tier_flags = bytes[65];
-        let min_cert_seq = u32::from_le_bytes([bytes[66], bytes[67], bytes[68], bytes[69]]);
-        Ok(Self {
+        for (i, &(sid, _)) in self.revoked_servers.iter().enumerate() {
+            if sid == 0 || (i > 0 && sid <= self.revoked_servers[i - 1].0) {
+                return Err(HmnnWireError::InvalidDirectory(
+                    "AlliedCellEntry revoked_servers invalid or unsorted",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes `AlliedCellEntry` (`72..=202` bytes) into `writer`.
+    pub fn encode_into(&self, writer: &mut Writer) -> Result<(), HmnnWireError> {
+        self.validate()?;
+        writer.write_fixed(&self.cell_id);
+        writer.write_fixed(&self.root_stamp_pub);
+        writer.write_u8(self.status as u8);
+        writer.write_u8(self.tier_flags);
+        writer.write_u32(self.min_cert_seq);
+        match self.prev_root_stamp_pub {
+            Some((prev_pub, until_month)) => {
+                writer.write_u8(1);
+                writer.write_fixed(&prev_pub);
+                writer.write_u16(until_month);
+            }
+            None => writer.write_u8(0),
+        }
+        writer.write_u8(self.revoked_servers.len() as u8);
+        for &(sid, min_seq) in &self.revoked_servers {
+            writer.write_u16(sid);
+            writer.write_u32(min_seq);
+        }
+        Ok(())
+    }
+
+    /// Decodes `AlliedCellEntry` from `reader`.
+    pub fn decode_from(reader: &mut Reader<'_>) -> Result<Self, HmnnWireError> {
+        let cell_id = reader.read_fixed::<32>()?;
+        let root_stamp_pub = reader.read_fixed::<32>()?;
+        let status = CellStatus::from_u8(reader.read_u8()?)?;
+        let tier_flags = reader.read_u8()?;
+        let min_cert_seq = reader.read_u32()?;
+        let prev_root_stamp_pub = if reader.read_bool_u8()? {
+            Some((reader.read_fixed::<32>()?, reader.read_u16()?))
+        } else {
+            None
+        };
+        let rev_count = usize::from(reader.read_u8()?);
+        if rev_count > MAX_REVOKED_SERVERS {
+            return Err(HmnnWireError::InvalidDirectory(
+                "AlliedCellEntry revoked_servers exceeds 16",
+            ));
+        }
+        let mut revoked_servers = Vec::with_capacity(rev_count);
+        for _ in 0..rev_count {
+            revoked_servers.push((reader.read_u16()?, reader.read_u32()?));
+        }
+        let entry = Self {
             cell_id,
             root_stamp_pub,
             status,
             tier_flags,
             min_cert_seq,
-        })
+            prev_root_stamp_pub,
+            revoked_servers,
+        };
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    /// Encodes `AlliedCellEntry` into canonical bytes (`72..=202` bytes).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, HmnnWireError> {
+        let mut w = Writer::with_capacity(MIN_FED_CELL_ENTRY_LEN + self.revoked_servers.len() * 6);
+        self.encode_into(&mut w)?;
+        Ok(w.into_vec())
+    }
+
+    /// Strictly decodes canonical bytes (`72..=202` bytes) into `AlliedCellEntry`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, HmnnWireError> {
+        let mut r = Reader::new(bytes);
+        let entry = Self::decode_from(&mut r)?;
+        r.finish()?;
+        Ok(entry)
+    }
+}
+
+/// Rotatable `2/3` cold governance committee checkpoint for a Federation (`WP-2.1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FederationRoster {
+    /// Federation identifier.
+    #[serde(with = "serde_hex_32")]
+    pub federation_id: [u8; 32],
+    /// Monotonic federation roster epoch (`0` at genesis).
+    pub epoch_id: u32,
+    /// `FederationRoster_{E-1}.roster_hash()` (`[0; 32]` iff `epoch_id == 0`).
+    #[serde(with = "serde_hex_32")]
+    pub prev_roster_hash: [u8; 32],
+    /// Unix UTC issuance timestamp.
+    pub issued_at: u64,
+    /// Hard expiration timestamp (`<= issued_at + 180d`).
+    pub valid_until: u64,
+    /// Cold federation governance public keys (`1..=64`, strictly sorted ascending).
+    pub gov_pubkeys: Vec<[u8; 32]>,
+    /// Cold `>= Q` governance signatures from `FederationRoster_{E-1}` (or self-signed at epoch 0).
+    pub gov_quorum_sigs: QuorumSigBundle,
+}
+
+impl FederationRoster {
+    /// Validates structural invariants, validity bounds, and strictly sorted committee keys.
+    pub fn validate_body(&self) -> Result<(), HmnnWireError> {
+        if self.epoch_id == 0 && self.prev_roster_hash != [0u8; 32] {
+            return Err(HmnnWireError::InvalidRoster(
+                "federation epoch 0 requires zero prev_roster_hash",
+            ));
+        }
+        if self.epoch_id > 0 && self.prev_roster_hash == [0u8; 32] {
+            return Err(HmnnWireError::InvalidRoster(
+                "federation epoch > 0 requires non-zero prev_roster_hash",
+            ));
+        }
+        if self.valid_until <= self.issued_at
+            || self.valid_until - self.issued_at > ROSTER_MAX_VALIDITY_SECS
+        {
+            return Err(HmnnWireError::InvalidRoster(
+                "FederationRoster valid_until must be within (issued_at, issued_at + 180d]",
+            ));
+        }
+        if self.gov_pubkeys.is_empty() || self.gov_pubkeys.len() > MAX_CELL_OPERATORS {
+            return Err(HmnnWireError::InvalidCommitteeSize(self.gov_pubkeys.len()));
+        }
+        for i in 1..self.gov_pubkeys.len() {
+            if self.gov_pubkeys[i] <= self.gov_pubkeys[i - 1] {
+                return Err(HmnnWireError::InvalidRoster(
+                    "FederationRoster gov_pubkeys must be strictly sorted ascending",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes canonical `SHA-256(b"HUMOCO_FED_ROSTER_V1" || body)`.
+    pub fn roster_hash(&self) -> Result<[u8; 32], HmnnWireError> {
+        self.validate_body()?;
+        let mut w = Writer::with_capacity(64 + self.gov_pubkeys.len() * 32);
+        w.write_fixed(&self.federation_id);
+        w.write_u32(self.epoch_id);
+        w.write_fixed(&self.prev_roster_hash);
+        w.write_u64(self.issued_at);
+        w.write_u64(self.valid_until);
+        w.write_u8(self.gov_pubkeys.len() as u8);
+        for pk in &self.gov_pubkeys {
+            w.write_fixed(pk);
+        }
+        let mut h = Sha256::new();
+        h.update(HMNN_FED_ROSTER_V1_DOMAIN);
+        h.update(w.into_vec());
+        Ok(h.finalize().into())
+    }
+
+    /// Verifies epoch-0 self-signed `FederationRoster` (`all` or `>= Q` cold keys).
+    pub fn verify_self_signed(&self) -> Result<(), HmnnWireError> {
+        if self.epoch_id != 0 {
+            return Err(HmnnWireError::InvalidRoster(
+                "verify_self_signed applies strictly to epoch 0",
+            ));
+        }
+        let digest = self.roster_hash()?;
+        self.gov_quorum_sigs.verify(&self.gov_pubkeys, &digest)
+    }
+
+    /// Verifies a transition from `prev` to `self` respecting `Q(K)`, `churn_cap`, and voluntary `SwapGovKey`s.
+    pub fn verify_transition(
+        &self,
+        prev: &FederationRoster,
+        swaps: &[SwapGovKey],
+    ) -> Result<(), HmnnWireError> {
+        if self.federation_id != prev.federation_id {
+            return Err(HmnnWireError::InvalidRoster(
+                "FederationRoster federation_id mismatch",
+            ));
+        }
+        if self.epoch_id != prev.epoch_id.saturating_add(1) {
+            return Err(HmnnWireError::InvalidRoster(
+                "FederationRoster epoch_id must increment by 1",
+            ));
+        }
+        if self.prev_roster_hash != prev.roster_hash()? {
+            return Err(HmnnWireError::InvalidRoster(
+                "FederationRoster prev_roster_hash mismatch",
+            ));
+        }
+        let mut effective_prev: BTreeSet<[u8; 32]> = prev.gov_pubkeys.iter().copied().collect();
+        for sw in swaps {
+            if sw.network_id != self.federation_id || sw.epoch_id != self.epoch_id {
+                return Err(HmnnWireError::InvalidRoster(
+                    "FederationRoster SwapGovKey epoch/federation mismatch",
+                ));
+            }
+            sw.verify()?;
+            if !effective_prev.remove(&sw.old_gov_pub) {
+                return Err(HmnnWireError::InvalidRoster(
+                    "SwapGovKey old_gov_pub not found in prev FederationRoster",
+                ));
+            }
+            if !effective_prev.insert(sw.new_gov_pub) {
+                return Err(HmnnWireError::InvalidRoster(
+                    "SwapGovKey new_gov_pub duplicates member",
+                ));
+            }
+        }
+        let next_set: BTreeSet<[u8; 32]> = self.gov_pubkeys.iter().copied().collect();
+        let added = next_set.difference(&effective_prev).count();
+        let removed = effective_prev.difference(&next_set).count();
+        let cap = churn_cap(prev.gov_pubkeys.len())?;
+        if added > cap || removed > cap {
+            return Err(HmnnWireError::InvalidRoster(
+                "FederationRoster churn exceeds churn_cap(K)",
+            ));
+        }
+        let req_q = quorum_threshold(prev.gov_pubkeys.len())?;
+        let sig_count = self.gov_quorum_sigs.sigs.len();
+        if sig_count < req_q {
+            return Err(HmnnWireError::InvalidQuorumBundle(
+                "FederationRoster signatures below Q(K)",
+            ));
+        }
+        let digest = self.roster_hash()?;
+        self.gov_quorum_sigs.verify(&prev.gov_pubkeys, &digest)
     }
 }
 
@@ -1337,7 +1683,7 @@ impl FederationDirectory {
             .map_err(|_| HmnnWireError::InvalidDirectory("too many allied cells"))?;
         w.write_u16(cell_count);
         for c in &self.allied_cells {
-            w.write_fixed(&c.to_bytes());
+            c.encode_into(&mut w)?;
         }
 
         let lane_count = u16::try_from(self.lanes.len())
@@ -1422,11 +1768,10 @@ impl FederationDirectory {
         }
 
         let cell_count = usize::from(r.read_u16()?);
-        r.check_capacity(cell_count, FED_CELL_ENTRY_LEN)?;
+        r.check_capacity(cell_count, MIN_FED_CELL_ENTRY_LEN)?;
         let mut allied_cells = Vec::with_capacity(cell_count);
         for _ in 0..cell_count {
-            let chunk = r.read_fixed::<FED_CELL_ENTRY_LEN>()?;
-            allied_cells.push(AlliedCellEntry::from_bytes(&chunk)?);
+            allied_cells.push(AlliedCellEntry::decode_from(&mut r)?);
         }
 
         let lane_count = usize::from(r.read_u16()?);
@@ -1482,5 +1827,18 @@ impl FederationDirectory {
         let digest = self.digest()?;
         self.cold_quorum_sigs
             .verify(federation_gov_pubkeys, &digest)
+    }
+
+    /// Deterministically prunes expired `EndorsementRevocation`s (`> 365d`) and trims excess
+    /// `offender_proofs` so `MAX_DIRECTORY_BYTES` (`64 KiB`) stays respected long-term (`WP-2.1`).
+    pub fn prune_expired_entries(&mut self, now_utc_secs: u64) {
+        const REVOCATION_TTL_SECS: u64 = 365 * 86_400;
+        const MAX_KEPT_OFFENDER_PROOFS: usize = 64;
+        self.revocations
+            .retain(|rev| rev.revoked_at.saturating_add(REVOCATION_TTL_SECS) >= now_utc_secs);
+        if self.offender_proofs.len() > MAX_KEPT_OFFENDER_PROOFS {
+            let drain_n = self.offender_proofs.len() - MAX_KEPT_OFFENDER_PROOFS;
+            self.offender_proofs.drain(0..drain_n);
+        }
     }
 }

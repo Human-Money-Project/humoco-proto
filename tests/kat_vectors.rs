@@ -368,12 +368,14 @@ fn kat_04_epoch_frozen_snapshot_256_bucket_digest() {
             is_depth_zero: true,
             initial_allowance: 127,
             weight_units: 128,
+            stamp_origin: SlotStampOrigin::OwnServer(1),
         },
         AccountingDigestItem {
             slot: [0x04; 32],
             is_depth_zero: true,
             initial_allowance: 255,
             weight_units: 512,
+            stamp_origin: SlotStampOrigin::OwnServer(1),
         },
     ];
 
@@ -500,6 +502,8 @@ fn kat_05b_blind_stamp_key_tweaking_and_foreign_create_rejected() {
         status: CellStatus::Active,
         tier_flags: 0,
         min_cert_seq: 1,
+        prev_root_stamp_pub: None,
+        revoked_servers: Vec::new(),
     };
     attachment
         .verify(&home_cell_id, &bundle_root, &home_dir_entry, now_utc)

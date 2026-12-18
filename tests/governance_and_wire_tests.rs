@@ -53,9 +53,15 @@ fn build_7_operator_cell(
         roster_valid_until: now_secs + ROSTER_MAX_VALIDITY_SECS,
         notice_published_at: 0,
         root_stamp_pub: det_key(99).verifying_key().to_bytes(),
+        prev_root_stamp_pub: None,
         min_cert_seq: 1,
         max_retention_quarters: 44,
         snapshot_root: [0u8; 32],
+        cell_daily_own_cap: DEFAULT_CELL_DAILY_OWN_CAP,
+        cell_global_foreign_cap: Q_GLOBAL_DAY,
+        custom_partner_caps: Vec::new(),
+        revoked_servers: Vec::new(),
+        revoked_roaming_origins: Vec::new(),
         operators,
         gov_quorum_sigs: QuorumSigBundle {
             signer_bitmap: 0,
@@ -395,6 +401,7 @@ fn proto_wire_decoders_reject_inflated_counts_and_nonzero_pow() {
             state: WireSlotStateTag::FirstWrite,
             branch_allowance: 127,
             path_split_count: 0,
+            stamp_origin: SlotStampOrigin::None,
             entry_a: good_entry,
             entry_b: None,
             commit_qc: None,
@@ -544,11 +551,14 @@ fn proto_snapshot_signs_metadata_and_vm_stamp_verifies_key() {
         network_id: net,
         epoch_id: 0,
         roster_epoch_id: 0,
+        snapshot_quarter: encode_quarter(2026, 4).unwrap(),
         locks_digest: locks_d,
         accounting_digest: acc_d,
         snapshot_root: root,
         finalized_depth0_count: 10,
         finalized_weight_units: 1280,
+        own_server_totals: Vec::new(),
+        foreign_cell_totals: Vec::new(),
         lock_quorum_sigs: QuorumSigBundle {
             signer_bitmap: 0,
             sigs: Vec::new(),
@@ -582,4 +592,264 @@ fn proto_snapshot_signs_metadata_and_vm_stamp_verifies_key() {
     let mut forged = stamp;
     forged.write_seq = 9_999;
     assert!(!forged.verify(&net, &lock_pubs[0]));
+}
+
+#[test]
+fn proto_phase2_federation_roster_and_throttled_revoked_servers() {
+    use curve25519_dalek::{constants::RISTRETTO_BASEPOINT_POINT, scalar::Scalar};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let now = ymd_first_utc_secs(2026, 12).unwrap() + 10 * 86_400;
+    let fed_id = [0x33; 32];
+    let mut g_sks = [det_key(10), det_key(11), det_key(12), det_key(13)];
+    g_sks.sort_by_key(|sk| sk.verifying_key().to_bytes());
+    let g_pubs: Vec<[u8; 32]> = g_sks.iter().map(|s| s.verifying_key().to_bytes()).collect();
+
+    let mut fed0 = FederationRoster {
+        federation_id: fed_id,
+        epoch_id: 0,
+        prev_roster_hash: [0u8; 32],
+        issued_at: now,
+        valid_until: now + ROSTER_MAX_VALIDITY_SECS,
+        gov_pubkeys: g_pubs.clone(),
+        gov_quorum_sigs: QuorumSigBundle {
+            signer_bitmap: 0,
+            sigs: Vec::new(),
+        },
+    };
+    let h0 = fed0.roster_hash().unwrap();
+    let pairs0: Vec<(usize, [u8; 64])> = (0..3)
+        .map(|i| (i, g_sks[i].sign(&h0).to_bytes()))
+        .collect();
+    fed0.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(4, pairs0).unwrap();
+    fed0.verify_self_signed().unwrap();
+
+    // Rotate key 0 via SwapGovKey into epoch 1
+    let new_sk = det_key(91);
+    let swap = SwapGovKey::sign(
+        fed_id,
+        1,
+        &g_sks[0],
+        new_sk.verifying_key().to_bytes(),
+        now + 60,
+    );
+    let mut g1_pubs = g_pubs[1..].to_vec();
+    g1_pubs.push(new_sk.verifying_key().to_bytes());
+    g1_pubs.sort();
+
+    let mut fed1 = FederationRoster {
+        federation_id: fed_id,
+        epoch_id: 1,
+        prev_roster_hash: h0,
+        issued_at: now + 60,
+        valid_until: now + 60 + ROSTER_MAX_VALIDITY_SECS,
+        gov_pubkeys: g1_pubs,
+        gov_quorum_sigs: QuorumSigBundle {
+            signer_bitmap: 0,
+            sigs: Vec::new(),
+        },
+    };
+    let h1 = fed1.roster_hash().unwrap();
+    let pairs1: Vec<(usize, [u8; 64])> = (0..3)
+        .map(|i| (i, g_sks[i].sign(&h1).to_bytes()))
+        .collect();
+    fed1.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(4, pairs1).unwrap();
+    fed1.verify_transition(&fed0, &[swap]).unwrap();
+
+    // Variable AlliedCellEntry (revoked_servers + prev_root_stamp_pub) + CellStatus::Throttled
+    let old_root = det_key(77);
+    let new_root = det_key(78);
+    let cur_month = encode_epoch_month(2026, 12).unwrap();
+    let cell_id = [0xAA; 32];
+    let entry = AlliedCellEntry {
+        cell_id,
+        root_stamp_pub: new_root.verifying_key().to_bytes(),
+        status: CellStatus::Throttled,
+        tier_flags: 1,
+        min_cert_seq: 1,
+        prev_root_stamp_pub: Some((old_root.verifying_key().to_bytes(), cur_month + 2)),
+        revoked_servers: vec![(2, 5)],
+    };
+    let raw_entry = entry.to_bytes().unwrap();
+    assert!((MIN_FED_CELL_ENTRY_LEN..=MAX_FED_CELL_ENTRY_LEN).contains(&raw_entry.len()));
+    assert_eq!(AlliedCellEntry::from_bytes(&raw_entry).unwrap(), entry);
+
+    let mut rng = StdRng::seed_from_u64(0xABCD);
+    let base_sk = Scalar::from(424_242u64);
+    let base_pub = (base_sk * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
+    let cert_s1 = DelegationCert::create_signed(
+        cell_id,
+        1,
+        1,
+        cur_month,
+        cur_month + 1,
+        2_500,
+        base_pub,
+        &old_root,
+    )
+    .unwrap();
+    let target = [0xBB; 32];
+    let bundle_root = [0xCC; 32];
+    let p_attr = derive_tweaked_pubkey(&base_pub, StampPurpose::Postage, cur_month, 16).unwrap();
+    let x_attr = derive_tweaked_secret(&base_sk, StampPurpose::Postage, cur_month, 16);
+    let msg_h = compute_stamp_message(&target, &bundle_root, StampPurpose::Postage, cur_month, 16);
+    let (comm, nonces) = issuer_start_blind_session(&mut rng, StampPurpose::Postage, cur_month, 16);
+    let (breq, bst) = client_blind_message(&mut rng, &comm, p_attr, msg_h).unwrap();
+    let bresp = issuer_sign_blinded_clause(&mut rng, nonces, &x_attr, &breq).unwrap();
+    let cstamp = client_unblind_stamp(&bst, &bresp).unwrap();
+
+    // Server 1 passes under Throttled + prev_root_stamp_pub overlap; server 2 with seq 4 fails.
+    let st_s1 = StampAttachment {
+        purpose: StampPurpose::Postage,
+        epoch_month: cur_month,
+        weight_class: 16,
+        cert: cert_s1,
+        cell_stamp: cstamp.clone(),
+    };
+    st_s1.verify(&target, &bundle_root, &entry, now).unwrap();
+
+    let cert_s2 = DelegationCert::create_signed(
+        cell_id,
+        2,
+        4,
+        cur_month,
+        cur_month + 1,
+        2_500,
+        base_pub,
+        &new_root,
+    )
+    .unwrap();
+    let st_s2 = StampAttachment {
+        purpose: StampPurpose::Postage,
+        epoch_month: cur_month,
+        weight_class: 16,
+        cert: cert_s2,
+        cell_stamp: cstamp,
+    };
+    assert_eq!(
+        st_s2.verify(&target, &bundle_root, &entry, now),
+        Err(HmnnWireError::InvalidStamp(
+            "DelegationCert server_id revoked in cell/directory"
+        ))
+    );
+}
+
+#[test]
+fn proto_phase2_snapshot_totals_binding_and_entry_cap() {
+    let now = 1_797_000_000u64;
+    let (net, r0, _, lock_sks) = build_7_operator_cell(now);
+    let lock_pubs = r0.lock_pubkeys();
+    let mut snap = EpochFrozenSnapshot {
+        network_id: net,
+        epoch_id: 0,
+        roster_epoch_id: 0,
+        snapshot_quarter: encode_quarter(2026, 4).unwrap(),
+        locks_digest: [0x11; 32],
+        accounting_digest: [0x22; 32],
+        snapshot_root: compute_snapshot_root(&net, 0, &[0x11; 32], &[0x22; 32]),
+        finalized_depth0_count: 2,
+        finalized_weight_units: 144,
+        own_server_totals: vec![ServerEpochAccounting {
+            server_id: 1,
+            depth0_count: 1,
+            tq_units: 128,
+            entry_quarters: 512,
+        }],
+        foreign_cell_totals: vec![ForeignCellEpochAccounting {
+            issuer_cell_id: [0xAB; 32],
+            entry_count: 1,
+            tq_units: 16,
+            entry_quarters: 8,
+            postage_small_entries: 1,
+            postage_large_entries: 0,
+        }],
+        lock_quorum_sigs: QuorumSigBundle {
+            signer_bitmap: 0,
+            sigs: Vec::new(),
+        },
+    };
+    let digest = snap.signing_digest();
+    let pairs: Vec<(usize, [u8; 64])> = (0..5)
+        .map(|i| (i, lock_sks[i].sign(&digest).to_bytes()))
+        .collect();
+    snap.lock_quorum_sigs = QuorumSigBundle::from_indexed_sigs(7, pairs).unwrap();
+
+    let raw = snap.to_bytes().unwrap();
+    let decoded = EpochFrozenSnapshot::from_bytes(&raw).unwrap();
+    decoded.verify(&lock_pubs).unwrap();
+
+    let mut tampered = decoded;
+    tampered.foreign_cell_totals[0].entry_quarters += 1;
+    assert_eq!(
+        tampered.verify(&lock_pubs),
+        Err(HmnnWireError::InvalidSignature)
+    );
+
+    // Accounting entry cap (> 1024) rejected on decode & encode
+    let mut oversized = snap;
+    oversized.own_server_totals = (1..=1_025u16)
+        .map(|id| ServerEpochAccounting {
+            server_id: id,
+            depth0_count: 0,
+            tq_units: 0,
+            entry_quarters: 0,
+        })
+        .collect();
+    assert_eq!(
+        oversized.to_bytes(),
+        Err(HmnnWireError::InvalidBatch(
+            "EpochFrozenSnapshot accounting entries exceed 1024"
+        ))
+    );
+}
+
+#[test]
+fn proto_phase2_onboarding_manifest_and_stamp_auth_json() {
+    let root_sk = det_key(88);
+    let root_pub = root_sk.verifying_key().to_bytes();
+    let net_id = [0x99; 32];
+    let mut manifest = OnboardingManifest::create_signed(
+        net_id,
+        1,
+        1_797_000_000,
+        0,
+        "Regio-Notar Nord".to_string(),
+        vec![OnboardingIssuerEntry {
+            server_id: 1,
+            issuer_url: "https://issuer1.regio.example".to_string(),
+            topup_url: Some("https://topup.regio.example".to_string()),
+            register_url: None,
+        }],
+        &root_sk,
+    )
+    .unwrap();
+    manifest.verify(&root_pub, None).unwrap();
+
+    manifest.description = "Evil".to_string();
+    assert_eq!(
+        manifest.verify(&root_pub, None),
+        Err(HmnnWireError::InvalidSignature)
+    );
+
+    let auth = StampAuth::AccountToken {
+        auth_token: "tok-123".to_string(),
+    };
+    let json = serde_json::to_string(&auth).unwrap();
+    assert!(json.contains("\"kind\":\"account_token\""));
+    assert_eq!(serde_json::from_str::<StampAuth>(&json).unwrap(), auth);
+
+    for origin in [
+        SlotStampOrigin::None,
+        SlotStampOrigin::OwnServer(7),
+        SlotStampOrigin::ForeignCell {
+            cell_id: [0xAB; 32],
+            postage_is_large: true,
+        },
+    ] {
+        let origin_json = serde_json::to_string(&origin).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SlotStampOrigin>(&origin_json).unwrap(),
+            origin
+        );
+    }
 }

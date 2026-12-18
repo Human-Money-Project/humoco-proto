@@ -232,15 +232,13 @@ fn test_tq_7d_quarter_grace_and_month_rollover_grace() {
     assert!(is_valid_stamp_epoch_month(0, jan_2020_start + 100));
     assert!(!is_valid_stamp_epoch_month(1, jan_2020_start + 100));
 
-    // Q1 10y + P1Y rounding + P6M L2 retention = 45 quarters; cap = 48 quarters (49 rejected)
+    // Q1 10y + P1Y rounding = 44 quarters; cap = 44 quarters (45 rejected)
     let q1_2026 = encode_quarter(2026, 1).unwrap();
+    let q1_2037 = encode_quarter(2037, 1).unwrap(); // 44 quarters later
     let q2_2037 = encode_quarter(2037, 2).unwrap(); // 45 quarters later
-    let q1_2038 = encode_quarter(2038, 1).unwrap(); // 48 quarters later
-    let q2_2038 = encode_quarter(2038, 2).unwrap(); // 49 quarters later
-    assert_eq!(duration_factor_raw(q2_2037, q1_2026).unwrap(), 4);
-    assert_eq!(duration_factor_raw(q1_2038, q1_2026).unwrap(), 4);
+    assert_eq!(duration_factor_raw(q1_2037, q1_2026).unwrap(), 4);
     assert_eq!(
-        duration_factor_raw(q2_2038, q1_2026),
+        duration_factor_raw(q2_2037, q1_2026),
         Err(humoco_proto::hmnn::HmnnWireError::InvalidRetention(
             "retain_until_quarter exceeds MAX_HMNN_RETENTION_QUARTERS"
         ))

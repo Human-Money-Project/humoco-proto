@@ -2,7 +2,8 @@
 
 use crate::hmnn::codec::{Reader, Writer};
 use crate::hmnn::constants::{
-    HMNN_SNAPSHOT_V1_DOMAIN, HMNN_VM_STAMP_V1_DOMAIN, SNAPSHOT_BUCKET_COUNT,
+    HMNN_SNAPSHOT_V1_DOMAIN, HMNN_VM_STAMP_V1_DOMAIN, MAX_SNAPSHOT_ACCOUNTING_ENTRIES,
+    MAX_SNAPSHOT_BYTES, SNAPSHOT_BUCKET_COUNT,
 };
 use crate::hmnn::error::HmnnWireError;
 use crate::hmnn::quorum::QuorumSigBundle;
@@ -119,6 +120,171 @@ pub struct SnapshotSlotDigestInput {
     pub has_qc: bool,
 }
 
+/// Compact, Zero-PII stamp attribution stored on committed slots (`WP-2.5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SlotStampOrigin {
+    /// Unstamped entry (`depth 1..=6` covered by parent `branch_allowance`).
+    #[default]
+    None,
+    /// Stamped by an issuer belonging to this home cell (`server_id >= 1`).
+    OwnServer(u16),
+    /// Stamped via foreign partner cell `POSTAGE` (`cell_id`, `weight_class >= 64`).
+    ForeignCell {
+        /// Partner issuing cell identifier (`network_id`).
+        #[serde(with = "serde_hex_32")]
+        cell_id: [u8; 32],
+        /// `true` iff `weight_class` was `64` or `128` (large bundle / spam indicator).
+        postage_is_large: bool,
+    },
+}
+
+impl SlotStampOrigin {
+    /// Encodes canonical `SlotStampOrigin` (`1`, `3`, or `34` bytes).
+    pub fn encode_into(&self, writer: &mut Writer) {
+        match self {
+            Self::None => writer.write_u8(0),
+            Self::OwnServer(sid) => {
+                writer.write_u8(1);
+                writer.write_u16(*sid);
+            }
+            Self::ForeignCell {
+                cell_id,
+                postage_is_large,
+            } => {
+                writer.write_u8(2);
+                writer.write_fixed(cell_id);
+                writer.write_u8(u8::from(*postage_is_large));
+            }
+        }
+    }
+
+    /// Decodes canonical `SlotStampOrigin` from `reader`.
+    pub fn decode_from(reader: &mut Reader<'_>) -> Result<Self, HmnnWireError> {
+        match reader.read_u8()? {
+            0 => Ok(Self::None),
+            1 => {
+                let sid = reader.read_u16()?;
+                if sid == 0 {
+                    return Err(HmnnWireError::InvalidBatch(
+                        "OwnServer origin server_id must be >= 1",
+                    ));
+                }
+                Ok(Self::OwnServer(sid))
+            }
+            2 => {
+                let cell_id = reader.read_fixed::<32>()?;
+                let postage_is_large = reader.read_bool_u8()?;
+                Ok(Self::ForeignCell {
+                    cell_id,
+                    postage_is_large,
+                })
+            }
+            other => Err(HmnnWireError::InvalidTag(other)),
+        }
+    }
+
+    /// Hashes this origin deterministically into `Sha256`.
+    pub fn hash_into(&self, h: &mut Sha256) {
+        match self {
+            Self::None => h.update([0u8]),
+            Self::OwnServer(sid) => {
+                h.update([1u8]);
+                h.update(sid.to_le_bytes());
+            }
+            Self::ForeignCell {
+                cell_id,
+                postage_is_large,
+            } => {
+                h.update([2u8]);
+                h.update(cell_id);
+                h.update([u8::from(*postage_is_large)]);
+            }
+        }
+    }
+}
+
+/// Per-server own-cell accounting summary committed into [`EpochFrozenSnapshot`] (`WP-2.5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerEpochAccounting {
+    /// Issuing server ID (`>= 1`, sorted ascending).
+    pub server_id: u16,
+    /// Number of finalized `depth == 0` anchors created via this server.
+    pub depth0_count: u64,
+    /// Exact `T(q)` weight units stamped on lock nodes (`CREATE` + `POSTAGE`).
+    pub tq_units: u64,
+    /// Quarter-accurate storage liability (`(initial_allowance + 1) * delta_q` for `depth == 0`, `delta_q` for paid `depth >= 1`).
+    pub entry_quarters: u64,
+}
+
+impl ServerEpochAccounting {
+    /// Encodes `2 + 8 + 8 + 8 = 26` bytes.
+    pub fn encode_into(&self, writer: &mut Writer) {
+        writer.write_u16(self.server_id);
+        writer.write_u64(self.depth0_count);
+        writer.write_u64(self.tq_units);
+        writer.write_u64(self.entry_quarters);
+    }
+
+    /// Decodes `26` bytes from `reader`.
+    pub fn decode_from(reader: &mut Reader<'_>) -> Result<Self, HmnnWireError> {
+        let server_id = reader.read_u16()?;
+        if server_id == 0 {
+            return Err(HmnnWireError::InvalidBatch(
+                "ServerEpochAccounting server_id must be >= 1",
+            ));
+        }
+        Ok(Self {
+            server_id,
+            depth0_count: reader.read_u64()?,
+            tq_units: reader.read_u64()?,
+            entry_quarters: reader.read_u64()?,
+        })
+    }
+}
+
+/// Per-partner-cell foreign postage summary committed into [`EpochFrozenSnapshot`] (`WP-2.5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignCellEpochAccounting {
+    /// Partner issuing cell identifier (`network_id`, sorted ascending).
+    #[serde(with = "serde_hex_32")]
+    pub issuer_cell_id: [u8; 32],
+    /// Total finalized `M == 0` foreign-postage slots stored in this epoch.
+    pub entry_count: u64,
+    /// Exact `T(q)` weight units received (`matches GCRA`).
+    pub tq_units: u64,
+    /// Exact entry-quarters received (`sum(retain_until_quarter - snapshot_quarter).max(1)`).
+    pub entry_quarters: u64,
+    /// Everyday small postage entries (`4` / `16` weight class).
+    pub postage_small_entries: u64,
+    /// Large postage entries (`64` / `128` weight class).
+    pub postage_large_entries: u64,
+}
+
+impl ForeignCellEpochAccounting {
+    /// Encodes `32 + 8*5 = 72` bytes.
+    pub fn encode_into(&self, writer: &mut Writer) {
+        writer.write_fixed(&self.issuer_cell_id);
+        writer.write_u64(self.entry_count);
+        writer.write_u64(self.tq_units);
+        writer.write_u64(self.entry_quarters);
+        writer.write_u64(self.postage_small_entries);
+        writer.write_u64(self.postage_large_entries);
+    }
+
+    /// Decodes `72` bytes from `reader`.
+    pub fn decode_from(reader: &mut Reader<'_>) -> Result<Self, HmnnWireError> {
+        Ok(Self {
+            issuer_cell_id: reader.read_fixed::<32>()?,
+            entry_count: reader.read_u64()?,
+            tq_units: reader.read_u64()?,
+            entry_quarters: reader.read_u64()?,
+            postage_small_entries: reader.read_u64()?,
+            postage_large_entries: reader.read_u64()?,
+        })
+    }
+}
+
 /// Deterministic finalized depth-0 / postage accounting item hashed into `accounting_digest` (`SPEC.md` §7.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountingDigestItem {
@@ -130,6 +296,8 @@ pub struct AccountingDigestItem {
     pub initial_allowance: u8,
     /// Required postage / creation weight accounted at commit.
     pub weight_units: u16,
+    /// Stamp attribution (`None`, `OwnServer(id)`, or `ForeignCell`).
+    pub stamp_origin: SlotStampOrigin,
 }
 
 /// Computes the 256 bucket digests (`8 KiB`), `locks_digest`, `accounting_digest`, and `snapshot_root` (`SPEC.md` §7.1).
@@ -194,6 +362,7 @@ pub fn compute_snapshot_digests(
         acc_h.update([u8::from(item.is_depth_zero)]);
         acc_h.update([item.initial_allowance]);
         acc_h.update(item.weight_units.to_le_bytes());
+        item.stamp_origin.hash_into(&mut acc_h);
     }
     let accounting_digest: [u8; 32] = acc_h.finalize().into();
 
@@ -234,6 +403,8 @@ pub struct EpochFrozenSnapshot {
     pub epoch_id: u32,
     /// `RosterCheckpoint` epoch under which `lock_quorum_sigs` is verified.
     pub roster_epoch_id: u32,
+    /// Deterministic UTC quarter (`YYYY-QN`) derived from the Step-1 cutover timestamp.
+    pub snapshot_quarter: u16,
     /// Digest over all 256 prefix buckets (`locks_digest`).
     #[serde(with = "serde_hex_32")]
     pub locks_digest: [u8; 32],
@@ -247,25 +418,71 @@ pub struct EpochFrozenSnapshot {
     pub finalized_depth0_count: u64,
     /// Total finalized allowance/postage units in this epoch.
     pub finalized_weight_units: u64,
-    /// `>= Q(N)` `lock_pub` signatures over `snapshot_root`.
+    /// Own-cell per-server totals signed by `>= Q(N)` (sorted ascending by `server_id`).
+    #[serde(default)]
+    pub own_server_totals: Vec<ServerEpochAccounting>,
+    /// Foreign-partner-cell totals signed by `>= Q(N)` (sorted ascending by `issuer_cell_id`).
+    #[serde(default)]
+    pub foreign_cell_totals: Vec<ForeignCellEpochAccounting>,
+    /// `>= Q(N)` `lock_pub` signatures over `signing_digest()`.
     pub lock_quorum_sigs: QuorumSigBundle,
 }
 
 impl EpochFrozenSnapshot {
-    /// Computes the full snapshot quorum signing digest covering `snapshot_root` plus metadata fields.
+    /// Computes the full snapshot quorum signing digest covering `snapshot_root` plus metadata and accounting totals.
     pub fn signing_digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(HMNN_SNAPSHOT_V1_DOMAIN);
         h.update([0x06]);
         h.update(self.snapshot_root);
         h.update(self.roster_epoch_id.to_le_bytes());
+        h.update(self.snapshot_quarter.to_le_bytes());
         h.update(self.finalized_depth0_count.to_le_bytes());
         h.update(self.finalized_weight_units.to_le_bytes());
+        h.update((self.own_server_totals.len() as u32).to_le_bytes());
+        for s in &self.own_server_totals {
+            h.update(s.server_id.to_le_bytes());
+            h.update(s.depth0_count.to_le_bytes());
+            h.update(s.tq_units.to_le_bytes());
+            h.update(s.entry_quarters.to_le_bytes());
+        }
+        h.update((self.foreign_cell_totals.len() as u32).to_le_bytes());
+        for f in &self.foreign_cell_totals {
+            h.update(f.issuer_cell_id);
+            h.update(f.entry_count.to_le_bytes());
+            h.update(f.tq_units.to_le_bytes());
+            h.update(f.entry_quarters.to_le_bytes());
+            h.update(f.postage_small_entries.to_le_bytes());
+            h.update(f.postage_large_entries.to_le_bytes());
+        }
         h.finalize().into()
     }
 
-    /// Verifies `snapshot_root` derivation and `>= Q(N)` `lock_pubkeys` signatures over `signing_digest()`.
+    /// Validates accounting vector bounds/sorting, `snapshot_root` derivation, and `>= Q(N)` `lock_pubkeys` signatures.
     pub fn verify(&self, lock_pubkeys: &[[u8; 32]]) -> Result<(), HmnnWireError> {
+        let total_entries = self
+            .own_server_totals
+            .len()
+            .saturating_add(self.foreign_cell_totals.len());
+        if total_entries > MAX_SNAPSHOT_ACCOUNTING_ENTRIES {
+            return Err(HmnnWireError::InvalidQuorumBundle(
+                "EpochFrozenSnapshot accounting entries exceed 1024",
+            ));
+        }
+        for (i, s) in self.own_server_totals.iter().enumerate() {
+            if s.server_id == 0 || (i > 0 && s.server_id <= self.own_server_totals[i - 1].server_id) {
+                return Err(HmnnWireError::InvalidQuorumBundle(
+                    "EpochFrozenSnapshot own_server_totals invalid or unsorted",
+                ));
+            }
+        }
+        for (i, f) in self.foreign_cell_totals.iter().enumerate() {
+            if i > 0 && f.issuer_cell_id <= self.foreign_cell_totals[i - 1].issuer_cell_id {
+                return Err(HmnnWireError::InvalidQuorumBundle(
+                    "EpochFrozenSnapshot foreign_cell_totals must be strictly sorted",
+                ));
+            }
+        }
         let expected_root = compute_snapshot_root(
             &self.network_id,
             self.epoch_id,
@@ -283,29 +500,108 @@ impl EpochFrozenSnapshot {
 
     /// Encodes `EpochFrozenSnapshot` into `writer`.
     pub fn encode_into(&self, writer: &mut Writer) -> Result<(), HmnnWireError> {
+        let total_entries = self
+            .own_server_totals
+            .len()
+            .saturating_add(self.foreign_cell_totals.len());
+        if total_entries > MAX_SNAPSHOT_ACCOUNTING_ENTRIES {
+            return Err(HmnnWireError::InvalidBatch(
+                "EpochFrozenSnapshot accounting entries exceed 1024",
+            ));
+        }
         writer.write_fixed(&self.network_id);
         writer.write_u32(self.epoch_id);
         writer.write_u32(self.roster_epoch_id);
+        writer.write_u16(self.snapshot_quarter);
         writer.write_fixed(&self.locks_digest);
         writer.write_fixed(&self.accounting_digest);
         writer.write_fixed(&self.snapshot_root);
         writer.write_u64(self.finalized_depth0_count);
         writer.write_u64(self.finalized_weight_units);
+        writer.write_u16(self.own_server_totals.len() as u16);
+        for s in &self.own_server_totals {
+            s.encode_into(writer);
+        }
+        writer.write_u16(self.foreign_cell_totals.len() as u16);
+        for f in &self.foreign_cell_totals {
+            f.encode_into(writer);
+        }
         self.lock_quorum_sigs.encode_into(writer)
+    }
+
+    /// Serializes `EpochFrozenSnapshot` enforcing `<= 80 KiB` (`MAX_SNAPSHOT_BYTES`).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, HmnnWireError> {
+        let mut w = Writer::with_capacity(512);
+        self.encode_into(&mut w)?;
+        let out = w.into_vec();
+        if out.len() > MAX_SNAPSHOT_BYTES {
+            return Err(HmnnWireError::InvalidBatch(
+                "EpochFrozenSnapshot exceeds MAX_SNAPSHOT_BYTES (80 KiB)",
+            ));
+        }
+        Ok(out)
     }
 
     /// Decodes `EpochFrozenSnapshot` from `reader`.
     pub fn decode_from(reader: &mut Reader<'_>) -> Result<Self, HmnnWireError> {
+        let network_id = reader.read_fixed::<32>()?;
+        let epoch_id = reader.read_u32()?;
+        let roster_epoch_id = reader.read_u32()?;
+        let snapshot_quarter = reader.read_u16()?;
+        let locks_digest = reader.read_fixed::<32>()?;
+        let accounting_digest = reader.read_fixed::<32>()?;
+        let snapshot_root = reader.read_fixed::<32>()?;
+        let finalized_depth0_count = reader.read_u64()?;
+        let finalized_weight_units = reader.read_u64()?;
+        let own_count = usize::from(reader.read_u16()?);
+        reader.check_capacity(own_count, 26)?;
+        if own_count > MAX_SNAPSHOT_ACCOUNTING_ENTRIES {
+            return Err(HmnnWireError::InvalidBatch(
+                "own_server_totals exceeds 1024",
+            ));
+        }
+        let mut own_server_totals = Vec::with_capacity(own_count);
+        for _ in 0..own_count {
+            own_server_totals.push(ServerEpochAccounting::decode_from(reader)?);
+        }
+        let foreign_count = usize::from(reader.read_u16()?);
+        reader.check_capacity(foreign_count, 72)?;
+        if own_count.saturating_add(foreign_count) > MAX_SNAPSHOT_ACCOUNTING_ENTRIES {
+            return Err(HmnnWireError::InvalidBatch(
+                "EpochFrozenSnapshot accounting entries exceed 1024",
+            ));
+        }
+        let mut foreign_cell_totals = Vec::with_capacity(foreign_count);
+        for _ in 0..foreign_count {
+            foreign_cell_totals.push(ForeignCellEpochAccounting::decode_from(reader)?);
+        }
+        let lock_quorum_sigs = QuorumSigBundle::decode_from(reader)?;
         Ok(Self {
-            network_id: reader.read_fixed::<32>()?,
-            epoch_id: reader.read_u32()?,
-            roster_epoch_id: reader.read_u32()?,
-            locks_digest: reader.read_fixed::<32>()?,
-            accounting_digest: reader.read_fixed::<32>()?,
-            snapshot_root: reader.read_fixed::<32>()?,
-            finalized_depth0_count: reader.read_u64()?,
-            finalized_weight_units: reader.read_u64()?,
-            lock_quorum_sigs: QuorumSigBundle::decode_from(reader)?,
+            network_id,
+            epoch_id,
+            roster_epoch_id,
+            snapshot_quarter,
+            locks_digest,
+            accounting_digest,
+            snapshot_root,
+            finalized_depth0_count,
+            finalized_weight_units,
+            own_server_totals,
+            foreign_cell_totals,
+            lock_quorum_sigs,
         })
+    }
+
+    /// Strictly decodes `EpochFrozenSnapshot` from canonical bytes (`<= 80 KiB`).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, HmnnWireError> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(HmnnWireError::InvalidBatch(
+                "EpochFrozenSnapshot exceeds MAX_SNAPSHOT_BYTES (80 KiB)",
+            ));
+        }
+        let mut r = Reader::new(bytes);
+        let snap = Self::decode_from(&mut r)?;
+        r.finish()?;
+        Ok(snap)
     }
 }

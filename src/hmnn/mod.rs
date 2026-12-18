@@ -8,6 +8,7 @@ pub mod error;
 pub mod governance;
 pub mod http_wire;
 pub mod quorum;
+pub mod roaming;
 pub mod snapshot;
 pub mod stamp;
 
@@ -18,5 +19,6 @@ pub use error::*;
 pub use governance::*;
 pub use http_wire::*;
 pub use quorum::*;
+pub use roaming::*;
 pub use snapshot::*;
 pub use stamp::*;

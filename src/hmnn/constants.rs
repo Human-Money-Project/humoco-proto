@@ -53,8 +53,8 @@ pub const PEER_NONCE_TTL_SECS: u64 = 120;
 /// Extra safety margin (`1d`) added to `RETENTION_PURGE_GRACE_SECS` (`30d`) for physical purge.
 pub const PURGE_CLOCK_SKEW_SECS: u64 = 86_400;
 
-/// Maximum HMNN retention horizon in quarters (`48` = 12 years: 10y max voucher + 1y rounding + 6m L2 retention + 2q clock-skew buffer).
-pub const MAX_HMNN_RETENTION_QUARTERS: u16 = 48;
+/// Maximum HMNN retention horizon in quarters (`44` = 11 years: 10y max voucher + 1y rounding/buffer).
+pub const MAX_HMNN_RETENTION_QUARTERS: u16 = 44;
 
 /// Minimum configurable cell-level retention cap in quarters.
 pub const MIN_CELL_RETENTION_QUARTERS: u16 = 4;
@@ -101,11 +101,56 @@ pub const HMNN_SHARD_RECEIPT_LEN: usize = 176;
 /// Fixed binary length of `HmnnEquivocationProof`.
 pub const HMNN_EQUIVOCATION_PROOF_LEN: usize = 294;
 
-/// Fixed packed binary length of `DelegationCert` (note: ~139B in plan summary; exact packed sum is 141B).
+/// Fixed binary length of `DelegationCert` (`141B`).
 pub const DELEGATION_CERT_LEN: usize = 141;
 
-/// Fixed binary length of `AlliedCellEntry` inside `FederationDirectory`.
-pub const FED_CELL_ENTRY_LEN: usize = 70;
+/// Fixed binary length of `RoamingIssuerCert` (`79B` body + `64B` Ed25519 signature).
+pub const ROAMING_ISSUER_CERT_LEN: usize = 143;
+
+/// Maximum unit capacity allowed on a single `RoamingPass`.
+pub const MAX_ROAMING_PASS_UNITS: u32 = 4_096;
+
+/// `RoamingPass.allowed_purpose_mask` bit allowing `POSTAGE` stamps (`0x01`).
+pub const ROAMING_PURPOSE_POSTAGE: u8 = 0x01;
+
+/// `RoamingPass.allowed_purpose_mask` bit allowing `CREATE` stamps (`0x02`).
+pub const ROAMING_PURPOSE_CREATE: u8 = 0x02;
+
+/// `RoamingPass.allowed_purpose_mask` permitting both `POSTAGE` and `CREATE` (`0x03`).
+pub const ROAMING_PURPOSE_BOTH: u8 = 0x03;
+
+/// Minimum encoded byte length of `AlliedCellEntry` inside `FederationDirectory`.
+pub const MIN_FED_CELL_ENTRY_LEN: usize = 72;
+
+/// Maximum encoded byte length of `AlliedCellEntry` inside `FederationDirectory` (16 revoked servers + overlap root key).
+pub const MAX_FED_CELL_ENTRY_LEN: usize = 202;
+
+/// Throttled partner-cell rate factor in basis points (`2_500` = `25%` of `Q_CELL_DAY` = `1_250`/day).
+pub const THROTTLED_CELL_RATE_BPS: u16 = 2_500;
+
+/// Default per-cell daily own-issuer GCRA cap (`50_000` `T(q)` units/day).
+pub const DEFAULT_CELL_DAILY_OWN_CAP: u64 = 50_000;
+
+/// Constitutional floor on `RosterCheckpoint.cell_daily_own_cap` (`4_096` guarantees `25%` = `1_024` CREATE fits).
+pub const MIN_CELL_DAILY_OWN_CAP: u64 = 4_096;
+
+/// Minimum allowed `custom_partner_caps` entry (`256` ensures `POSTAGE 128` bursts work).
+pub const MIN_CUSTOM_PARTNER_CAP: u64 = 256;
+
+/// Maximum number of `custom_partner_caps` entries on a `RosterCheckpoint`.
+pub const MAX_CUSTOM_PARTNER_CAPS: usize = 64;
+
+/// Maximum number of per-server revocations carried on `RosterCheckpoint` or `AlliedCellEntry`.
+pub const MAX_REVOKED_SERVERS: usize = 16;
+
+/// Floor `F_min` for the 4-anchor own-cell outlier protection threshold (`L_dyn(i) >= 2_048`).
+pub const OWN_CELL_ANCHOR_FLOOR: u64 = 2_048;
+
+/// Maximum combined accounting entries (`own_server_totals + foreign_cell_totals`) in `EpochFrozenSnapshot`.
+pub const MAX_SNAPSHOT_ACCOUNTING_ENTRIES: usize = 1_024;
+
+/// Maximum encoded byte size of a single `EpochFrozenSnapshot` (`80 KiB`).
+pub const MAX_SNAPSHOT_BYTES: usize = 80 * 1024;
 
 /// Fixed byte length of a ROS-safe 4-clause Blind Schnorr `cell_stamp` (`R' [32B] || s' [32B] || salt [32B]`).
 pub const BLIND_SCHNORR_STAMP_LEN: usize = 96;
@@ -229,16 +274,32 @@ pub const HMNN_CBS_CHAL_V1_DOMAIN: &[u8] = b"HUMOCO_CBS_CHAL_V1";
 /// Domain tag for self-signed `VmRollbackStamp` (`H5`).
 pub const HMNN_VM_STAMP_V1_DOMAIN: &[u8] = b"HUMOCO_HMNN_VM_STAMP_V1\0";
 
-/// Computes the unified `2/3` quorum threshold `Q(N)` for `N in 1..=64` (`SPEC.md` §1.1).
+/// Domain tag (`19B`) for `RoamingIssuerCert` (`143B`) cold `root_stamp_sk` signature preimage.
+pub const HMNN_ROAM_CERT_V1_DOMAIN: &[u8] = b"HUMOCO_ROAM_CERT_V1";
+
+/// Domain tag (`19B`) for server-pinned `RoamingPass` signature preimage.
+pub const HMNN_ROAM_PASS_V1_DOMAIN: &[u8] = b"HUMOCO_ROAM_PASS_V1";
+
+/// Domain tag (`20B`) for holder-signed `RoamingDebitReceipt` signature preimage.
+pub const HMNN_ROAM_DEBIT_V1_DOMAIN: &[u8] = b"HUMOCO_ROAM_DEBIT_V1";
+
+/// Domain tag (`19B`) for target-signed `RoamingPassVoidReceipt` signature preimage.
+pub const HMNN_ROAM_VOID_V1_DOMAIN: &[u8] = b"HUMOCO_ROAM_VOID_V1";
+
+/// Domain tag (`20B`) for cold-signed `OnboardingManifest` signature preimage.
+pub const HMNN_ONBOARDING_V1_DOMAIN: &[u8] = b"HUMOCO_ONBOARDING_V1";
+
+/// Domain tag (`19B`) for `FederationRoster` hash and governance signature preimage.
+pub const HMNN_FED_ROSTER_V1_DOMAIN: &[u8] = b"HUMOCO_FED_ROSTER_V1";
+
+/// Computes the unified `2/3` quorum threshold `Q(N) = ceil(2N / 3)` for `N in 1..=64` (`SPEC.md` §1.1).
+///
+/// Examples: `1->1`, `2->2`, `3->2`, `4->3`, `5->4`, `6->4`, `7->5`, ..., `64->43`.
 pub fn quorum_threshold(n: usize) -> Result<usize, HmnnWireError> {
     if n == 0 || n > MAX_CELL_OPERATORS {
         return Err(HmnnWireError::InvalidCommitteeSize(n));
     }
-    if n <= 2 {
-        Ok(n)
-    } else {
-        Ok((2 * n) / 3 + 1)
-    }
+    Ok((2 * n).div_ceil(3))
 }
 
 /// Computes the per-epoch membership churn cap `max(1, min(4, floor((K - 1) / 3)))` (`SPEC.md` §1.2).
@@ -247,4 +308,43 @@ pub fn churn_cap(prev_n: usize) -> Result<usize, HmnnWireError> {
         return Err(HmnnWireError::InvalidCommitteeSize(prev_n));
     }
     Ok(((prev_n - 1) / 3).clamp(1, MAX_CHURN_PER_EPOCH))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quorum_threshold_ceil_two_thirds_for_all_committee_sizes() {
+        assert_eq!(
+            quorum_threshold(0),
+            Err(HmnnWireError::InvalidCommitteeSize(0))
+        );
+        assert_eq!(
+            quorum_threshold(65),
+            Err(HmnnWireError::InvalidCommitteeSize(65))
+        );
+
+        let expected_small = [
+            (1usize, 1usize),
+            (2, 2),
+            (3, 2),
+            (4, 3),
+            (5, 4),
+            (6, 4),
+            (7, 5),
+            (10, 7),
+            (20, 14),
+            (64, 43),
+        ];
+        for (n, q) in expected_small {
+            assert_eq!(quorum_threshold(n).unwrap(), q, "n={n}");
+        }
+        for n in 1..=MAX_CELL_OPERATORS {
+            let q = quorum_threshold(n).unwrap();
+            assert!(q >= 1 && q <= n, "n={n}");
+            assert!(3 * q >= 2 * n, "n={n}");
+            assert!(3 * (q - 1) < 2 * n, "n={n}");
+        }
+    }
 }
