@@ -899,4 +899,90 @@ mod tests {
         );
         void_rec.verify(&roam2).unwrap();
     }
+
+    #[test]
+    fn roaming_pass_verify_rejects_mismatched_cert_bounds_and_forged_sig() {
+        let root_sk = SigningKey::from_bytes(&[10; 32]);
+        let roam_sk = SigningKey::from_bytes(&[11; 32]);
+        let holder_sk = SigningKey::from_bytes(&[12; 32]);
+        let cell_id = [0xAA; 32];
+        let roam_cert = RoamingIssuerCert::create_signed(
+            cell_id,
+            1,
+            5,
+            84,
+            86,
+            10_000,
+            roam_sk.verifying_key().to_bytes(),
+            &root_sk,
+        )
+        .unwrap();
+        let valid_pass = RoamingPass::create_signed(
+            cell_id,
+            1,
+            2,
+            5,
+            [0x33; 16],
+            256,
+            ROAMING_PURPOSE_BOTH,
+            84,
+            86,
+            holder_sk.verifying_key().to_bytes(),
+            &roam_sk,
+        )
+        .unwrap();
+        valid_pass.verify(&roam_cert).unwrap();
+
+        let mut wrong_cell = valid_pass.clone();
+        wrong_cell.cell_id = [0xBB; 32];
+        assert_eq!(
+            wrong_cell.verify(&roam_cert),
+            Err(HmnnWireError::InvalidStamp(
+                "RoamingPass cell_id mismatches RoamingIssuerCert"
+            ))
+        );
+
+        let mut wrong_srv = valid_pass.clone();
+        wrong_srv.origin_server_id = 3;
+        assert_eq!(
+            wrong_srv.verify(&roam_cert),
+            Err(HmnnWireError::InvalidStamp(
+                "RoamingPass origin_server_id mismatches RoamingIssuerCert"
+            ))
+        );
+
+        let mut wrong_seq = valid_pass.clone();
+        wrong_seq.origin_roam_cert_seq = 6;
+        assert_eq!(
+            wrong_seq.verify(&roam_cert),
+            Err(HmnnWireError::InvalidStamp(
+                "RoamingPass origin_roam_cert_seq mismatches RoamingIssuerCert"
+            ))
+        );
+
+        let mut early = valid_pass.clone();
+        early.valid_from_month = 83;
+        assert_eq!(
+            early.verify(&roam_cert),
+            Err(HmnnWireError::InvalidStamp(
+                "RoamingPass validity outside RoamingIssuerCert"
+            ))
+        );
+
+        let mut late = valid_pass.clone();
+        late.valid_until_month = 87;
+        assert_eq!(
+            late.verify(&roam_cert),
+            Err(HmnnWireError::InvalidStamp(
+                "RoamingPass validity outside RoamingIssuerCert"
+            ))
+        );
+
+        let mut bad_sig = valid_pass;
+        bad_sig.origin_sig[0] ^= 0xFF;
+        assert_eq!(
+            bad_sig.verify(&roam_cert),
+            Err(HmnnWireError::InvalidStamp("invalid RoamingPass origin_sig"))
+        );
+    }
 }
