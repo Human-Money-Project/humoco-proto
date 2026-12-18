@@ -618,9 +618,8 @@ fn proto_phase2_federation_roster_and_throttled_revoked_servers() {
         },
     };
     let h0 = fed0.roster_hash().unwrap();
-    let pairs0: Vec<(usize, [u8; 64])> = (0..3)
-        .map(|i| (i, g_sks[i].sign(&h0).to_bytes()))
-        .collect();
+    let pairs0: Vec<(usize, [u8; 64])> =
+        (0..3).map(|i| (i, g_sks[i].sign(&h0).to_bytes())).collect();
     fed0.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(4, pairs0).unwrap();
     fed0.verify_self_signed().unwrap();
 
@@ -650,9 +649,8 @@ fn proto_phase2_federation_roster_and_throttled_revoked_servers() {
         },
     };
     let h1 = fed1.roster_hash().unwrap();
-    let pairs1: Vec<(usize, [u8; 64])> = (0..3)
-        .map(|i| (i, g_sks[i].sign(&h1).to_bytes()))
-        .collect();
+    let pairs1: Vec<(usize, [u8; 64])> =
+        (0..3).map(|i| (i, g_sks[i].sign(&h1).to_bytes())).collect();
     fed1.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(4, pairs1).unwrap();
     fed1.verify_transition(&fed0, &[swap]).unwrap();
 
@@ -852,4 +850,110 @@ fn proto_phase2_onboarding_manifest_and_stamp_auth_json() {
             origin
         );
     }
+}
+
+#[test]
+fn proto_verify_roster_chain_and_manifest_overlap_and_server_id_symmetry() {
+    let now = 1_797_000_000u64;
+    let (net_id, r0, gov_sks, _) = build_7_operator_cell(now);
+
+    assert_eq!(verify_roster_chain(&r0, &[]).unwrap(), r0);
+
+    let mut r1 = r0.clone();
+    r1.epoch_id = 1;
+    r1.prev_roster_hash = r0.roster_hash().unwrap();
+    r1.issued_at = now + 60;
+    r1.roster_valid_until = r1.issued_at + ROSTER_MAX_VALIDITY_SECS;
+    let d1 = r1.roster_hash().unwrap();
+    let sigs1: Vec<(usize, [u8; 64])> = (0..5)
+        .map(|i| (i, gov_sks[i].sign(&d1).to_bytes()))
+        .collect();
+    r1.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(7, sigs1).unwrap();
+    assert_eq!(
+        verify_roster_chain(&r0, &[r0.clone(), r1.clone()]).unwrap(),
+        r1
+    );
+
+    // Forged self-signed epoch-0 replacement must be rejected
+    let mut forged_r0 = r0.clone();
+    forged_r0.root_stamp_pub = det_key(201).verifying_key().to_bytes();
+    let df = forged_r0.roster_hash().unwrap();
+    let sigsf: Vec<(usize, [u8; 64])> = (0..5)
+        .map(|i| (i, gov_sks[i].sign(&df).to_bytes()))
+        .collect();
+    forged_r0.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(7, sigsf).unwrap();
+    assert_eq!(
+        verify_roster_chain(&r0, &[forged_r0]),
+        Err(HmnnWireError::InvalidRoster(
+            "roster_chain root does not match trusted_anchor"
+        ))
+    );
+
+    // Non-monotonic epoch must be rejected
+    assert_eq!(
+        verify_roster_chain(&r0, &[r1.clone(), r1]),
+        Err(HmnnWireError::InvalidRoster(
+            "non-monotonic roster_chain epoch_id"
+        ))
+    );
+
+    // OnboardingManifest overlap key valid in until_month, rejected in until_month + 1
+    let old_sk = det_key(91);
+    let old_pub = old_sk.verifying_key().to_bytes();
+    let new_pub = det_key(92).verifying_key().to_bytes();
+    let oct_ts = ymd_first_utc_secs(2026, 10).unwrap() + 1_000;
+    let nov_ts = ymd_first_utc_secs(2026, 11).unwrap() + 1_000;
+    let oct_m = encode_epoch_month(2026, 10).unwrap();
+
+    let m_ok = OnboardingManifest::create_signed(
+        net_id,
+        1,
+        oct_ts,
+        0,
+        "Cell".to_string(),
+        vec![OnboardingIssuerEntry {
+            server_id: 1,
+            issuer_url: "https://i1.example".to_string(),
+            topup_url: None,
+            register_url: None,
+        }],
+        &old_sk,
+    )
+    .unwrap();
+    m_ok.verify(&new_pub, Some((old_pub, oct_m))).unwrap();
+
+    let m_expired = OnboardingManifest::create_signed(
+        net_id,
+        2,
+        nov_ts,
+        0,
+        "Cell".to_string(),
+        vec![OnboardingIssuerEntry {
+            server_id: 1,
+            issuer_url: "https://i1.example".to_string(),
+            topup_url: None,
+            register_url: None,
+        }],
+        &old_sk,
+    )
+    .unwrap();
+    assert_eq!(
+        m_expired.verify(&new_pub, Some((old_pub, oct_m))),
+        Err(HmnnWireError::InvalidSignature)
+    );
+
+    // ServerEpochAccounting encode_into symmetry: reject server_id == 0
+    let mut w = Writer::with_capacity(32);
+    let zero_srv = ServerEpochAccounting {
+        server_id: 0,
+        depth0_count: 1,
+        tq_units: 10,
+        entry_quarters: 4,
+    };
+    assert_eq!(
+        zero_srv.encode_into(&mut w),
+        Err(HmnnWireError::InvalidBatch(
+            "ServerEpochAccounting server_id must be >= 1"
+        ))
+    );
 }

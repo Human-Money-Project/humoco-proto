@@ -567,7 +567,11 @@ impl RoamingPassVoidReceipt {
             ));
         }
         let digest = self.signing_digest();
-        if !verify_ed25519_strict(&target_roam_cert.roam_ed25519_pub, &digest, &self.target_sig) {
+        if !verify_ed25519_strict(
+            &target_roam_cert.roam_ed25519_pub,
+            &digest,
+            &self.target_sig,
+        ) {
             return Err(HmnnWireError::InvalidStamp(
                 "invalid RoamingPassVoidReceipt target_sig",
             ));
@@ -757,8 +761,11 @@ impl OnboardingManifest {
         if verify_ed25519_strict(root_stamp_pub, &digest, &self.root_sig) {
             return Ok(());
         }
-        if let Some((prev_pub, _)) = prev_root_stamp_pub {
-            if verify_ed25519_strict(&prev_pub, &digest, &self.root_sig) {
+        if let Some((prev_pub, until_month)) = prev_root_stamp_pub {
+            let manifest_month = crate::hmnn::allowance::epoch_month_of_utc_secs(self.issued_at)?;
+            if manifest_month <= until_month
+                && verify_ed25519_strict(&prev_pub, &digest, &self.root_sig)
+            {
                 return Ok(());
             }
         }
@@ -802,17 +809,9 @@ mod tests {
         let deleg_pub = curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT
             .compress()
             .to_bytes();
-        let deleg = DelegationCert::create_signed(
-            cell_id,
-            1,
-            10,
-            84,
-            86,
-            2_500,
-            deleg_pub,
-            &root_sk,
-        )
-        .unwrap();
+        let deleg =
+            DelegationCert::create_signed(cell_id, 1, 10, 84, 86, 2_500, deleg_pub, &root_sk)
+                .unwrap();
         let roam1 = RoamingIssuerCert::create_signed(
             cell_id,
             1,
@@ -871,14 +870,8 @@ mod tests {
         .unwrap();
         pass.verify(&roam1).unwrap();
 
-        let debit = RoamingDebitReceipt::create_signed(
-            pass.pass_id,
-            2,
-            1,
-            128,
-            [0x66; 16],
-            &holder_sk,
-        );
+        let debit =
+            RoamingDebitReceipt::create_signed(pass.pass_id, 2, 1, 128, [0x66; 16], &holder_sk);
         debit.verify(&pass).unwrap();
 
         let settlement = RoamingSettlementProof {
@@ -982,7 +975,9 @@ mod tests {
         bad_sig.origin_sig[0] ^= 0xFF;
         assert_eq!(
             bad_sig.verify(&roam_cert),
-            Err(HmnnWireError::InvalidStamp("invalid RoamingPass origin_sig"))
+            Err(HmnnWireError::InvalidStamp(
+                "invalid RoamingPass origin_sig"
+            ))
         );
     }
 }

@@ -792,17 +792,9 @@ mod tests {
         let base_sk = Scalar::from(42u64);
         let base_pub = (base_sk * RISTRETTO_BASEPOINT_POINT).compress().to_bytes();
 
-        let err = DelegationCert::create_signed(
-            [0x11; 32],
-            0,
-            1,
-            80,
-            82,
-            2_500,
-            base_pub,
-            &root_sk,
-        )
-        .unwrap_err();
+        let err =
+            DelegationCert::create_signed([0x11; 32], 0, 1, 80, 82, 2_500, base_pub, &root_sk)
+                .unwrap_err();
         assert_eq!(
             err,
             HmnnWireError::InvalidStamp("DelegationCert server_id must be >= 1")
@@ -816,8 +808,7 @@ mod tests {
         for bad_idx in 0..4 {
             let (commitments, nonces) =
                 issuer_start_blind_session(&mut rng, StampPurpose::Postage, 80, 4);
-            let (mut req, _) =
-                client_blind_message(&mut rng, &commitments, p_attr, msg_h).unwrap();
+            let (mut req, _) = client_blind_message(&mut rng, &commitments, p_attr, msg_h).unwrap();
             req.challenges[bad_idx] = [0xFFu8; 32]; // non-canonical scalar
             let sign_err = issuer_sign_blinded_clause(&mut rng, nonces, &x_attr, &req).unwrap_err();
             assert_eq!(

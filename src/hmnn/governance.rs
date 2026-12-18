@@ -620,9 +620,7 @@ impl RosterCheckpoint {
         }
         let rev_srv_count = usize::from(reader.read_u8()?);
         if rev_srv_count > MAX_REVOKED_SERVERS {
-            return Err(HmnnWireError::InvalidRoster(
-                "revoked_servers exceeds 16",
-            ));
+            return Err(HmnnWireError::InvalidRoster("revoked_servers exceeds 16"));
         }
         let mut revoked_servers = Vec::with_capacity(rev_srv_count);
         for _ in 0..rev_srv_count {
@@ -682,6 +680,40 @@ impl RosterCheckpoint {
         r.finish()?;
         Ok(roster)
     }
+}
+
+/// Verifies a `RosterCheckpoint` chain anchored to a locally trusted `trusted_anchor`.
+///
+/// Rejects forged self-signed replacements at `trusted_anchor.epoch_id`, non-monotonic epochs,
+/// and any invalid `Roster_{E} -> Roster_{E+1}` transition.
+pub fn verify_roster_chain(
+    trusted_anchor: &RosterCheckpoint,
+    chain: &[RosterCheckpoint],
+) -> Result<RosterCheckpoint, HmnnWireError> {
+    trusted_anchor.validate_body()?;
+    if chain.is_empty() {
+        return Ok(trusted_anchor.clone());
+    }
+    let mut current = trusted_anchor.clone();
+    let mut idx = 0usize;
+    if chain[0].epoch_id == trusted_anchor.epoch_id {
+        if &chain[0] != trusted_anchor {
+            return Err(HmnnWireError::InvalidRoster(
+                "roster_chain root does not match trusted_anchor",
+            ));
+        }
+        idx = 1;
+    }
+    for next in &chain[idx..] {
+        if next.epoch_id <= current.epoch_id {
+            return Err(HmnnWireError::InvalidRoster(
+                "non-monotonic roster_chain epoch_id",
+            ));
+        }
+        next.verify_transition(&current, &[], &[], &[])?;
+        current = next.clone();
+    }
+    Ok(current)
 }
 
 /// Cell genesis manifest deriving the immutable `network_id` (`SPEC.md` §3.1).

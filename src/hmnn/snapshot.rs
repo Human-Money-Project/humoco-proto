@@ -218,12 +218,18 @@ pub struct ServerEpochAccounting {
 }
 
 impl ServerEpochAccounting {
-    /// Encodes `2 + 8 + 8 + 8 = 26` bytes.
-    pub fn encode_into(&self, writer: &mut Writer) {
+    /// Encodes `2 + 8 + 8 + 8 = 26` bytes (`server_id >= 1`).
+    pub fn encode_into(&self, writer: &mut Writer) -> Result<(), HmnnWireError> {
+        if self.server_id == 0 {
+            return Err(HmnnWireError::InvalidBatch(
+                "ServerEpochAccounting server_id must be >= 1",
+            ));
+        }
         writer.write_u16(self.server_id);
         writer.write_u64(self.depth0_count);
         writer.write_u64(self.tq_units);
         writer.write_u64(self.entry_quarters);
+        Ok(())
     }
 
     /// Decodes `26` bytes from `reader`.
@@ -470,7 +476,8 @@ impl EpochFrozenSnapshot {
             ));
         }
         for (i, s) in self.own_server_totals.iter().enumerate() {
-            if s.server_id == 0 || (i > 0 && s.server_id <= self.own_server_totals[i - 1].server_id) {
+            if s.server_id == 0 || (i > 0 && s.server_id <= self.own_server_totals[i - 1].server_id)
+            {
                 return Err(HmnnWireError::InvalidQuorumBundle(
                     "EpochFrozenSnapshot own_server_totals invalid or unsorted",
                 ));
@@ -520,7 +527,7 @@ impl EpochFrozenSnapshot {
         writer.write_u64(self.finalized_weight_units);
         writer.write_u16(self.own_server_totals.len() as u16);
         for s in &self.own_server_totals {
-            s.encode_into(writer);
+            s.encode_into(writer)?;
         }
         writer.write_u16(self.foreign_cell_totals.len() as u16);
         for f in &self.foreign_cell_totals {
