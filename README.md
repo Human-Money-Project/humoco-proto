@@ -1,6 +1,12 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money (HuMoCo) Logo" width="84" />
+
 # `humoco-proto` — Shared Layer-2 Wire & Verifier Kernel
 
 **Version:** `0.3.0` · **Safety:** `#![forbid(unsafe_code)]` · `#![deny(missing_docs)]` · **`wasm32`-clean** · **License:** Apache-2.0
+
+</div>
 
 `humoco-proto` is the single source of truth for Layer-2 wire formats, cryptographic domain separators, quarterly retention math, and zero-trust verifiers in the **Human Money (HuMoCo)** ecosystem. By sharing one audited Rust kernel across clients and servers — with zero unsafe code and full `wasm32-unknown-unknown` portability — both Launch v1.0 Sync-Locks and Phase-2 Notary Cells verify identical bytes everywhere.
 
