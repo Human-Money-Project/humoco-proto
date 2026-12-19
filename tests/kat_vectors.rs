@@ -181,13 +181,14 @@ fn kat_02_quorum_sig_bundle_commit_qc_and_equivocation() {
 
     let qc = CommitQc::from_receipts(&pubs, &receipts).unwrap();
     assert_eq!(qc.quorum_sigs.signer_bitmap, 0b001_1111);
-    qc.verify_with_lock_pubkeys(&pubs).unwrap();
+    let digest = qc.receipt_digest();
+    qc.quorum_sigs.verify(&pubs, &digest).unwrap();
 
     let mut non_canon_qc = qc.clone();
     non_canon_qc.quorum_sigs.signer_bitmap = 0b1001_1111;
     non_canon_qc.quorum_sigs.sigs.push([0u8; 64]);
     assert_eq!(
-        non_canon_qc.verify_with_lock_pubkeys(&pubs),
+        non_canon_qc.quorum_sigs.verify(&pubs, &digest),
         Err(HmnnWireError::InvalidQuorumBundle(
             "signer_bitmap sets bit >= committee size"
         ))
@@ -197,7 +198,7 @@ fn kat_02_quorum_sig_bundle_commit_qc_and_equivocation() {
     small_qc.quorum_sigs.signer_bitmap = 0b0000_1111;
     small_qc.quorum_sigs.sigs.truncate(4);
     assert_eq!(
-        small_qc.verify_with_lock_pubkeys(&pubs),
+        small_qc.quorum_sigs.verify(&pubs, &digest),
         Err(HmnnWireError::InvalidQuorumBundle(
             "insufficient signatures for 2/3 quorum"
         ))
@@ -237,11 +238,16 @@ fn kat_02_quorum_sig_bundle_commit_qc_and_equivocation() {
         .collect();
     let offset_qc = CommitQc::from_receipts(&pubs, &offset_receipts).unwrap();
     assert_eq!(offset_qc.quorum_sigs.signer_bitmap, 0b111_1100);
-    offset_qc.verify_with_lock_pubkeys(&pubs).unwrap();
+    offset_qc
+        .quorum_sigs
+        .verify(&pubs, &offset_qc.receipt_digest())
+        .unwrap();
     let mut bad_offset_qc = offset_qc.clone();
     bad_offset_qc.quorum_sigs.sigs[4][0] ^= 0xFF;
     assert_eq!(
-        bad_offset_qc.verify_with_lock_pubkeys(&pubs),
+        bad_offset_qc
+            .quorum_sigs
+            .verify(&pubs, &bad_offset_qc.receipt_digest()),
         Err(HmnnWireError::InvalidSignature)
     );
 
@@ -273,7 +279,10 @@ fn kat_02_quorum_sig_bundle_commit_qc_and_equivocation() {
         })
         .collect();
     let full_qc = CommitQc::from_receipts(&sorted_full_pubs, &full_receipts).unwrap();
-    full_qc.verify_with_lock_pubkeys(&sorted_full_pubs).unwrap();
+    full_qc
+        .quorum_sigs
+        .verify(&sorted_full_pubs, &full_qc.receipt_digest())
+        .unwrap();
 
     let mut bad_sig_a = proof.clone();
     bad_sig_a.sig_a[0] ^= 0x01;
@@ -327,36 +336,44 @@ fn kat_04_epoch_frozen_snapshot_256_bucket_digest() {
     let slots = vec![
         SnapshotSlotDigestInput {
             bucket: 0x00,
+            anchor_id: [0x00; 32],
             slot: [0x01; 32],
             state_tag: 2,
             branch_allowance: 127,
+            path_split_count: 0,
             entry_a_hash: [0xA1; 32],
             entry_b_hash: None,
             has_qc: true,
         },
         SnapshotSlotDigestInput {
             bucket: 0x42,
+            anchor_id: [0x42; 32],
             slot: [0x02; 32],
             state_tag: 0,
             branch_allowance: 126,
+            path_split_count: 1,
             entry_a_hash: [0xB2; 32],
             entry_b_hash: None,
             has_qc: false,
         },
         SnapshotSlotDigestInput {
             bucket: 0x42,
+            anchor_id: [0x42; 32],
             slot: [0x03; 32],
             state_tag: 1,
             branch_allowance: 63,
+            path_split_count: 2,
             entry_a_hash: [0xC1; 32],
             entry_b_hash: Some([0xC2; 32]),
             has_qc: false,
         },
         SnapshotSlotDigestInput {
             bucket: 0xFF,
+            anchor_id: [0xFF; 32],
             slot: [0x04; 32],
             state_tag: 2,
             branch_allowance: 0,
+            path_split_count: 6,
             entry_a_hash: [0xD4; 32],
             entry_b_hash: None,
             has_qc: true,

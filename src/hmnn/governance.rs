@@ -19,7 +19,7 @@ use crate::{
     decode_quarter, format_lock_delegate_message, is_valid_locator_url, serde_hex_32, serde_hex_64,
     verify_ed25519_strict, MAX_SERVER_URL_LEN,
 };
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -278,6 +278,18 @@ impl RosterCheckpoint {
                 "max_retention_quarters out of 4..=48 range",
             ));
         }
+        if self.root_stamp_pub == [0u8; 32] {
+            return Err(HmnnWireError::InvalidRoster(
+                "root_stamp_pub must not be zero",
+            ));
+        }
+        if let Some((prev_pub, _)) = self.prev_root_stamp_pub {
+            if prev_pub == [0u8; 32] {
+                return Err(HmnnWireError::InvalidRoster(
+                    "prev_root_stamp_pub must not be zero",
+                ));
+            }
+        }
         if self.operators.is_empty() || self.operators.len() > MAX_CELL_OPERATORS {
             return Err(HmnnWireError::InvalidCommitteeSize(self.operators.len()));
         }
@@ -451,6 +463,47 @@ impl RosterCheckpoint {
             return Err(HmnnWireError::InvalidRoster(
                 "min_cert_seq must be monotonic",
             ));
+        }
+        if self.issued_at < prev.issued_at {
+            return Err(HmnnWireError::InvalidRoster(
+                "roster issued_at must be monotonic",
+            ));
+        }
+        let max_churn = churn_cap(prev.operators.len())?;
+        if self.operators.len().abs_diff(prev.operators.len()) > max_churn {
+            return Err(HmnnWireError::InvalidRoster(
+                "committee size change exceeds churn_cap(K)",
+            ));
+        }
+        for &(sid, prev_seq) in &prev.revoked_servers {
+            let prev_eff = prev_seq.max(prev.min_cert_seq);
+            let next_eff = self
+                .revoked_servers
+                .iter()
+                .find(|&&(s, _)| s == sid)
+                .map(|&(_, sq)| sq)
+                .unwrap_or(0)
+                .max(self.min_cert_seq);
+            if next_eff < prev_eff {
+                return Err(HmnnWireError::InvalidRoster(
+                    "effective revoked_servers sequence must be monotonic",
+                ));
+            }
+        }
+        for &(sid, prev_seq) in &prev.revoked_roaming_origins {
+            let prev_eff = prev_seq.max(prev.min_cert_seq);
+            let next_eff = self
+                .revoked_roaming_origins
+                .iter()
+                .find(|&&(s, _)| s == sid)
+                .map(|&(_, sq)| sq)
+                .unwrap_or(0)
+                .max(self.min_cert_seq);
+            if next_eff < prev_eff {
+                return Err(HmnnWireError::InvalidRoster(
+                    "effective revoked_roaming_origins sequence must be monotonic",
+                ));
+            }
         }
         if prev.cell_mode == CellMode::Draining && self.cell_mode == CellMode::Active {
             return Err(HmnnWireError::InvalidRoster(
@@ -920,10 +973,11 @@ impl RosterHeartbeat {
         )
     }
 
-    /// Verifies top-of-hour alignment, `roster_valid_until`, `local_utc + 900s`, and `>= Q(N)` `lock_sk` signatures.
-    pub fn verify(
+    /// Verifies top-of-hour alignment, `roster_valid_until`, `local_utc + 900s`, and `>= Q(N)` non-revoked `lock_sk` signatures.
+    pub fn verify_against_roster(
         &self,
         roster: &RosterCheckpoint,
+        hot_key_revocations: &[HotKeyRevocation],
         local_utc_secs: u64,
     ) -> Result<(), HmnnWireError> {
         if self.network_id != roster.network_id || self.epoch_id != roster.epoch_id {
@@ -949,9 +1003,29 @@ impl RosterHeartbeat {
                 "bucket_ts exceeds local_utc + 15m skew",
             ));
         }
+        let excluded: Vec<[u8; 32]> = hot_key_revocations
+            .iter()
+            .filter(|rev| {
+                rev.network_id == roster.network_id
+                    && rev.epoch_id == roster.epoch_id
+                    && rev.verify(roster).is_ok()
+            })
+            .map(|rev| rev.old_lock_pub)
+            .collect();
         let digest = self.digest();
         let pubkeys = roster.lock_pubkeys();
-        self.lock_quorum_sigs.verify(&pubkeys, &digest)
+        self.lock_quorum_sigs
+            .verify_excluding(&pubkeys, &digest, &excluded)
+            .map(|_| ())
+    }
+
+    /// Verifies top-of-hour alignment, `roster_valid_until`, `local_utc + 900s`, and `>= Q(N)` `lock_sk` signatures.
+    pub fn verify(
+        &self,
+        roster: &RosterCheckpoint,
+        local_utc_secs: u64,
+    ) -> Result<(), HmnnWireError> {
+        self.verify_against_roster(roster, &[], local_utc_secs)
     }
 }
 
@@ -1032,10 +1106,31 @@ impl HotKeyRevocation {
                 "HotKeyRevocation operator keys not found in roster",
             ));
         }
-        if self.new_lock_pub != [0u8; 32] && self.new_lock_pub == self.old_lock_pub {
-            return Err(HmnnWireError::InvalidRoster(
-                "new_lock_pub must differ from old_lock_pub",
-            ));
+        if self.new_lock_pub != [0u8; 32] {
+            if self.new_lock_pub == self.old_lock_pub {
+                return Err(HmnnWireError::InvalidRoster(
+                    "new_lock_pub must differ from old_lock_pub",
+                ));
+            }
+            if self.new_lock_pub == self.gov_pub {
+                return Err(HmnnWireError::InvalidRoster(
+                    "new_lock_pub must differ from gov_pub",
+                ));
+            }
+            if VerifyingKey::from_bytes(&self.new_lock_pub).is_err() {
+                return Err(HmnnWireError::InvalidRoster(
+                    "new_lock_pub is not a valid Ed25519 verifying key",
+                ));
+            }
+            if roster
+                .operators
+                .iter()
+                .any(|o| o.lock_pub == self.new_lock_pub || o.gov_pub == self.new_lock_pub)
+            {
+                return Err(HmnnWireError::InvalidRoster(
+                    "new_lock_pub collides with an existing operator key",
+                ));
+            }
         }
         let digest = self.digest();
         if !verify_ed25519_strict(&self.gov_pub, &digest, &self.gov_sig) {
@@ -1173,9 +1268,11 @@ impl EndorsementCert {
                 "max_depth must be 0 when target_role != Federation",
             ));
         }
-        if self.valid_until <= self.issued_at {
+        if self.valid_until <= self.issued_at
+            || self.valid_until - self.issued_at > ROSTER_MAX_VALIDITY_SECS
+        {
             return Err(HmnnWireError::InvalidEndorsement(
-                "valid_until must be > issued_at",
+                "valid_until must be within (issued_at, issued_at + 180d]",
             ));
         }
         let mut w = Writer::with_capacity(96);
@@ -1211,6 +1308,8 @@ impl EndorsementCert {
     pub fn allows_stranger_green(&self, now_utc_secs: u64) -> bool {
         self.target_role == EndorsementRole::NotaryCell
             && usize::from(self.target_min_n) >= crate::hmnn::constants::MIN_PROD_CELL_OPERATORS
+            && self.valid_until > self.issued_at
+            && now_utc_secs >= self.issued_at
             && now_utc_secs <= self.valid_until
     }
 
@@ -1536,7 +1635,13 @@ impl FederationRoster {
                 "FederationRoster federation_id mismatch",
             ));
         }
-        if self.epoch_id != prev.epoch_id.saturating_add(1) {
+        let expected_epoch = prev
+            .epoch_id
+            .checked_add(1)
+            .ok_or(HmnnWireError::InvalidRoster(
+                "FederationRoster epoch_id overflow",
+            ))?;
+        if self.epoch_id != expected_epoch {
             return Err(HmnnWireError::InvalidRoster(
                 "FederationRoster epoch_id must increment by 1",
             ));
@@ -1546,7 +1651,10 @@ impl FederationRoster {
                 "FederationRoster prev_roster_hash mismatch",
             ));
         }
-        let mut effective_prev: BTreeSet<[u8; 32]> = prev.gov_pubkeys.iter().copied().collect();
+        let prev_set: BTreeSet<[u8; 32]> = prev.gov_pubkeys.iter().copied().collect();
+        let next_set: BTreeSet<[u8; 32]> = self.gov_pubkeys.iter().copied().collect();
+        let mut seen_olds: BTreeSet<[u8; 32]> = BTreeSet::new();
+        let mut seen_news: BTreeSet<[u8; 32]> = BTreeSet::new();
         for sw in swaps {
             if sw.network_id != self.federation_id || sw.epoch_id != self.epoch_id {
                 return Err(HmnnWireError::InvalidRoster(
@@ -1554,20 +1662,35 @@ impl FederationRoster {
                 ));
             }
             sw.verify()?;
-            if !effective_prev.remove(&sw.old_gov_pub) {
+            if !prev_set.contains(&sw.old_gov_pub) {
                 return Err(HmnnWireError::InvalidRoster(
                     "SwapGovKey old_gov_pub not found in prev FederationRoster",
                 ));
             }
-            if !effective_prev.insert(sw.new_gov_pub) {
+            if !seen_olds.insert(sw.old_gov_pub) {
                 return Err(HmnnWireError::InvalidRoster(
-                    "SwapGovKey new_gov_pub duplicates member",
+                    "duplicate SwapGovKey old_gov_pub",
+                ));
+            }
+            if prev_set.contains(&sw.new_gov_pub) || !seen_news.insert(sw.new_gov_pub) {
+                return Err(HmnnWireError::InvalidRoster(
+                    "SwapGovKey new_gov_pub collides with existing or swapped member",
+                ));
+            }
+            if next_set.contains(&sw.old_gov_pub) || !next_set.contains(&sw.new_gov_pub) {
+                return Err(HmnnWireError::InvalidRoster(
+                    "SwapGovKey did not replace old_gov_pub with new_gov_pub",
                 ));
             }
         }
-        let next_set: BTreeSet<[u8; 32]> = self.gov_pubkeys.iter().copied().collect();
-        let added = next_set.difference(&effective_prev).count();
-        let removed = effective_prev.difference(&next_set).count();
+        let added = next_set
+            .iter()
+            .filter(|k| !prev_set.contains(*k) && !seen_news.contains(*k))
+            .count();
+        let removed = prev_set
+            .iter()
+            .filter(|k| !next_set.contains(*k) && !seen_olds.contains(*k))
+            .count();
         let cap = churn_cap(prev.gov_pubkeys.len())?;
         if added > cap || removed > cap {
             return Err(HmnnWireError::InvalidRoster(
@@ -1729,8 +1852,14 @@ impl FederationDirectory {
 
         let cell_count = u16::try_from(self.allied_cells.len())
             .map_err(|_| HmnnWireError::InvalidDirectory("too many allied cells"))?;
+        let mut seen_cell_ids = BTreeSet::new();
         w.write_u16(cell_count);
         for c in &self.allied_cells {
+            if !seen_cell_ids.insert(c.cell_id) {
+                return Err(HmnnWireError::InvalidDirectory(
+                    "duplicate cell_id in allied_cells",
+                ));
+            }
             c.encode_into(&mut w)?;
         }
 
@@ -1818,8 +1947,15 @@ impl FederationDirectory {
         let cell_count = usize::from(r.read_u16()?);
         r.check_capacity(cell_count, MIN_FED_CELL_ENTRY_LEN)?;
         let mut allied_cells = Vec::with_capacity(cell_count);
+        let mut seen_cell_ids = BTreeSet::new();
         for _ in 0..cell_count {
-            allied_cells.push(AlliedCellEntry::decode_from(&mut r)?);
+            let entry = AlliedCellEntry::decode_from(&mut r)?;
+            if !seen_cell_ids.insert(entry.cell_id) {
+                return Err(HmnnWireError::InvalidDirectory(
+                    "duplicate cell_id in allied_cells",
+                ));
+            }
+            allied_cells.push(entry);
         }
 
         let lane_count = usize::from(r.read_u16()?);
@@ -1837,7 +1973,7 @@ impl FederationDirectory {
         }
 
         let rev_count = usize::from(r.read_u16()?);
-        r.check_capacity(rev_count, 160)?;
+        r.check_capacity(rev_count, 112)?;
         let mut revocations = Vec::with_capacity(rev_count);
         for _ in 0..rev_count {
             revocations.push(EndorsementRevocation::decode_from(&mut r)?);

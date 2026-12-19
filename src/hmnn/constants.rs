@@ -302,6 +302,14 @@ pub fn quorum_threshold(n: usize) -> Result<usize, HmnnWireError> {
     Ok((2 * n).div_ceil(3))
 }
 
+/// Computes the BFT read-quorum threshold `R(N) = N - Q(N) + 1` guaranteeing intersection with any `Q(N)` write quorum.
+///
+/// Examples: `1->1`, `2->1`, `3->2`, `4->2`, `5->2`, `6->3`, `7->3`.
+pub fn read_quorum_threshold(n: usize) -> Result<usize, HmnnWireError> {
+    let q = quorum_threshold(n)?;
+    Ok(n - q + 1)
+}
+
 /// Computes the per-epoch membership churn cap `max(1, min(4, floor((K - 1) / 3)))` (`SPEC.md` §1.2).
 pub fn churn_cap(prev_n: usize) -> Result<usize, HmnnWireError> {
     if prev_n == 0 || prev_n > MAX_CELL_OPERATORS {

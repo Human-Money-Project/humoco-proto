@@ -1,6 +1,6 @@
 [package]
 name = "humoco-proto"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Canonical wire protocol, DTOs, and zero-trust verifiers for HuMoCo Layer 2"
 license = "Apache-2.0"
@@ -17,6 +17,7 @@ sha3 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 thiserror = "1.0"
+zeroize = "1.7"
 
 [dev-dependencies]
 rand = "0.8"

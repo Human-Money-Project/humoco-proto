@@ -8,6 +8,7 @@ use crate::hmnn::constants::{
     MAX_CELL_OPERATORS, MAX_HMNN_RETENTION_QUARTERS,
 };
 use crate::hmnn::error::HmnnWireError;
+use crate::hmnn::governance::{HotKeyRevocation, RosterCheckpoint};
 use crate::{
     decode_quarter, quarter_of_timestamp_ms, retention_covers, serde_hex_32, serde_hex_64,
     verify_ed25519_strict,
@@ -235,8 +236,16 @@ impl QuorumSigBundle {
         })
     }
 
-    /// Verifies canonical bitmask, quorum count `>= Q(N)`, and every strict Ed25519 signature.
-    pub fn verify(&self, pubkeys: &[[u8; 32]], digest: &[u8; 32]) -> Result<(), HmnnWireError> {
+    /// Verifies canonical bitmask, every strict Ed25519 signature in `signer_bitmap`,
+    /// and that at least `Q(N)` valid signers are NOT listed in `excluded_pubkeys`.
+    ///
+    /// Returns the number of valid non-excluded signatures (`>= Q(N)`).
+    pub fn verify_excluding(
+        &self,
+        pubkeys: &[[u8; 32]],
+        digest: &[u8; 32],
+        excluded_pubkeys: &[[u8; 32]],
+    ) -> Result<usize, HmnnWireError> {
         let n = pubkeys.len();
         let req = quorum_threshold(n)?;
         if n < MAX_CELL_OPERATORS {
@@ -260,15 +269,29 @@ impl QuorumSigBundle {
         }
 
         let mut sig_pos = 0usize;
+        let mut valid_non_excluded = 0usize;
         for (i, pk) in pubkeys.iter().enumerate() {
             if (self.signer_bitmap & (1u64 << i)) != 0 {
                 if !verify_ed25519_strict(pk, digest, &self.sigs[sig_pos]) {
                     return Err(HmnnWireError::InvalidSignature);
                 }
+                if !excluded_pubkeys.contains(pk) {
+                    valid_non_excluded += 1;
+                }
                 sig_pos += 1;
             }
         }
-        Ok(())
+        if valid_non_excluded < req {
+            return Err(HmnnWireError::InvalidQuorumBundle(
+                "insufficient non-revoked signatures for 2/3 quorum",
+            ));
+        }
+        Ok(valid_non_excluded)
+    }
+
+    /// Verifies canonical bitmask, quorum count `>= Q(N)`, and every strict Ed25519 signature.
+    pub fn verify(&self, pubkeys: &[[u8; 32]], digest: &[u8; 32]) -> Result<(), HmnnWireError> {
+        self.verify_excluding(pubkeys, digest, &[]).map(|_| ())
     }
 }
 
@@ -471,7 +494,8 @@ impl CommitQc {
             entry_hash: first.entry_hash,
             quorum_sigs: bundle,
         };
-        qc.verify_with_lock_pubkeys(lock_pubkeys)?;
+        let digest = qc.receipt_digest();
+        qc.quorum_sigs.verify(lock_pubkeys, &digest)?;
         Ok(qc)
     }
 
@@ -485,7 +509,36 @@ impl CommitQc {
         )
     }
 
+    /// Verifies `CommitQc` strictly against `roster` and `hot_key_revocations`.
+    ///
+    /// Checks `network_id == roster.network_id`, `epoch_id == roster.epoch_id`, verifies every
+    /// signature in `signer_bitmap`, and enforces `>= Q(N)` valid non-revoked signatures.
+    pub fn verify_against_roster(
+        &self,
+        roster: &RosterCheckpoint,
+        hot_key_revocations: &[HotKeyRevocation],
+    ) -> Result<usize, HmnnWireError> {
+        if self.network_id != roster.network_id || self.epoch_id != roster.epoch_id {
+            return Err(HmnnWireError::InvalidQuorumBundle(
+                "CommitQc network_id or epoch_id mismatches roster",
+            ));
+        }
+        let excluded: Vec<[u8; 32]> = hot_key_revocations
+            .iter()
+            .filter(|rev| {
+                rev.network_id == roster.network_id
+                    && rev.epoch_id == roster.epoch_id
+                    && rev.verify(roster).is_ok()
+            })
+            .map(|rev| rev.old_lock_pub)
+            .collect();
+        let digest = self.receipt_digest();
+        self.quorum_sigs
+            .verify_excluding(&roster.lock_pubkeys(), &digest, &excluded)
+    }
+
     /// Verifies `CommitQc` strictly against `lock_pubkeys` of `Roster_{epoch_id}`.
+    #[deprecated(note = "use verify_against_roster")]
     pub fn verify_with_lock_pubkeys(&self, lock_pubkeys: &[[u8; 32]]) -> Result<(), HmnnWireError> {
         let digest = self.receipt_digest();
         self.quorum_sigs.verify(lock_pubkeys, &digest)
@@ -602,16 +655,26 @@ impl HmnnEquivocationProof {
         Ok(proof)
     }
 
-    /// Computes canonical proof ID (`SHA-256(b"HUMOCO_HMNN_EQUIV_V1" || proof_bytes)`).
+    /// Computes canonical proof ID over authenticated fields only (excluding unsigned `operator_idx` and signatures).
     pub fn proof_id(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(HMNN_EQUIVOCATION_V1_DOMAIN);
-        hasher.update(self.to_bytes());
+        hasher.update(self.network_id);
+        hasher.update(self.epoch_id.to_le_bytes());
+        hasher.update(self.slot);
+        hasher.update(self.lock_pub);
+        hasher.update(self.entry_hash_a);
+        hasher.update(self.entry_hash_b);
         hasher.finalize().into()
     }
 
-    /// Verifies `entry_hash_a < entry_hash_b` and both strict Ed25519 signatures against `lock_pub`.
+    /// Verifies `operator_idx < MAX_CELL_OPERATORS`, `entry_hash_a < entry_hash_b`, and both strict Ed25519 signatures against `lock_pub`.
     pub fn verify(&self) -> Result<(), HmnnWireError> {
+        if usize::from(self.operator_idx) >= MAX_CELL_OPERATORS {
+            return Err(HmnnWireError::InvalidEquivocationProof(
+                "operator_idx out of bounds (>= MAX_CELL_OPERATORS)",
+            ));
+        }
         if self.entry_hash_a >= self.entry_hash_b {
             return Err(HmnnWireError::InvalidEquivocationProof(
                 "entry_hash_a must be strictly less than entry_hash_b",
@@ -687,6 +750,11 @@ impl HmnnEquivocationProof {
         let mut sig_b = [0u8; 64];
         sig_b.copy_from_slice(&bytes[228..292]);
         let operator_idx = u16::from_le_bytes([bytes[292], bytes[293]]);
+        if usize::from(operator_idx) >= MAX_CELL_OPERATORS {
+            return Err(HmnnWireError::InvalidEquivocationProof(
+                "operator_idx out of bounds (>= MAX_CELL_OPERATORS)",
+            ));
+        }
         let proof = Self {
             network_id,
             epoch_id,

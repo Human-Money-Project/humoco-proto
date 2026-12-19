@@ -6,8 +6,9 @@ use crate::hmnn::constants::{
     MAX_SNAPSHOT_BYTES, SNAPSHOT_BUCKET_COUNT,
 };
 use crate::hmnn::error::HmnnWireError;
+use crate::hmnn::governance::{HotKeyRevocation, RosterCheckpoint};
 use crate::hmnn::quorum::QuorumSigBundle;
-use crate::{serde_hex_32, serde_hex_64, verify_ed25519_strict};
+use crate::{decode_quarter, serde_hex_32, serde_hex_64, verify_ed25519_strict};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -106,12 +107,16 @@ impl VmRollbackStamp {
 pub struct SnapshotSlotDigestInput {
     /// First byte of `anchor_id` (`0x00..=0xFF` bucket key).
     pub bucket: u8,
+    /// Full 32-byte `anchor_id` bound into the bucket digest (`PROTO-F1` / `NODE-ENG-F9`).
+    pub anchor_id: [u8; 32],
     /// Canonical 32-byte slot identifier.
     pub slot: [u8; 32],
     /// Slot state tag (`0 = FirstWrite`, `1 = Conflict`, `2 = Finalized`, `3 = DualQcLocked`).
     pub state_tag: u8,
     /// Stored `branch_allowance` (`0..=255`).
     pub branch_allowance: u8,
+    /// Stored `path_split_count` (`0..=MAX_SPLITS_PER_PATH`).
+    pub path_split_count: u8,
     /// Primary `entry_hash` (`min_entry` when `Conflict`).
     pub entry_a_hash: [u8; 32],
     /// Secondary `entry_hash` iff `Conflict` or `DualQcLocked`.
@@ -140,11 +145,16 @@ pub enum SlotStampOrigin {
 }
 
 impl SlotStampOrigin {
-    /// Encodes canonical `SlotStampOrigin` (`1`, `3`, or `34` bytes).
-    pub fn encode_into(&self, writer: &mut Writer) {
+    /// Encodes canonical `SlotStampOrigin` (`1`, `3`, or `34` bytes), rejecting `OwnServer(0)`.
+    pub fn encode_into(&self, writer: &mut Writer) -> Result<(), HmnnWireError> {
         match self {
             Self::None => writer.write_u8(0),
             Self::OwnServer(sid) => {
+                if *sid == 0 {
+                    return Err(HmnnWireError::InvalidBatch(
+                        "OwnServer origin server_id must be >= 1",
+                    ));
+                }
                 writer.write_u8(1);
                 writer.write_u16(*sid);
             }
@@ -157,6 +167,7 @@ impl SlotStampOrigin {
                 writer.write_u8(u8::from(*postage_is_large));
             }
         }
+        Ok(())
     }
 
     /// Decodes canonical `SlotStampOrigin` from `reader`.
@@ -333,9 +344,11 @@ pub fn compute_snapshot_digests(
         h.update(epoch_le);
         h.update([b as u8]);
         for rec in items.iter() {
+            h.update(rec.anchor_id);
             h.update(rec.slot);
             h.update([rec.state_tag]);
             h.update([rec.branch_allowance]);
+            h.update([rec.path_split_count]);
             h.update(rec.entry_a_hash);
             if let Some(eb) = rec.entry_b_hash {
                 h.update([1u8]);
@@ -464,8 +477,9 @@ impl EpochFrozenSnapshot {
         h.finalize().into()
     }
 
-    /// Validates accounting vector bounds/sorting, `snapshot_root` derivation, and `>= Q(N)` `lock_pubkeys` signatures.
-    pub fn verify(&self, lock_pubkeys: &[[u8; 32]]) -> Result<(), HmnnWireError> {
+    fn validate_body(&self) -> Result<(), HmnnWireError> {
+        decode_quarter(self.snapshot_quarter)
+            .map_err(|_| HmnnWireError::InvalidRetention("invalid snapshot_quarter"))?;
         let total_entries = self
             .own_server_totals
             .len()
@@ -501,6 +515,39 @@ impl EpochFrozenSnapshot {
                 "EpochFrozenSnapshot snapshot_root mismatch",
             ));
         }
+        Ok(())
+    }
+
+    /// Validates accounting vector bounds/sorting, `snapshot_quarter`, `snapshot_root` derivation,
+    /// and `>= Q(N)` non-revoked signatures against `roster` and `hot_key_revocations`.
+    pub fn verify_against_roster(
+        &self,
+        roster: &RosterCheckpoint,
+        hot_key_revocations: &[HotKeyRevocation],
+    ) -> Result<usize, HmnnWireError> {
+        if self.network_id != roster.network_id || self.roster_epoch_id != roster.epoch_id {
+            return Err(HmnnWireError::InvalidQuorumBundle(
+                "EpochFrozenSnapshot network_id or roster_epoch_id mismatch",
+            ));
+        }
+        self.validate_body()?;
+        let excluded: Vec<[u8; 32]> = hot_key_revocations
+            .iter()
+            .filter(|rev| {
+                rev.network_id == roster.network_id
+                    && rev.epoch_id == roster.epoch_id
+                    && rev.verify(roster).is_ok()
+            })
+            .map(|rev| rev.old_lock_pub)
+            .collect();
+        let digest = self.signing_digest();
+        self.lock_quorum_sigs
+            .verify_excluding(&roster.lock_pubkeys(), &digest, &excluded)
+    }
+
+    /// Validates accounting vector bounds/sorting, `snapshot_quarter`, `snapshot_root` derivation, and `>= Q(N)` `lock_pubkeys` signatures.
+    pub fn verify(&self, lock_pubkeys: &[[u8; 32]]) -> Result<(), HmnnWireError> {
+        self.validate_body()?;
         let digest = self.signing_digest();
         self.lock_quorum_sigs.verify(lock_pubkeys, &digest)
     }
@@ -555,6 +602,8 @@ impl EpochFrozenSnapshot {
         let epoch_id = reader.read_u32()?;
         let roster_epoch_id = reader.read_u32()?;
         let snapshot_quarter = reader.read_u16()?;
+        decode_quarter(snapshot_quarter)
+            .map_err(|_| HmnnWireError::InvalidRetention("invalid snapshot_quarter"))?;
         let locks_digest = reader.read_fixed::<32>()?;
         let accounting_digest = reader.read_fixed::<32>()?;
         let snapshot_root = reader.read_fixed::<32>()?;

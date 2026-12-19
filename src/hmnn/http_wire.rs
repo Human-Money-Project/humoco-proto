@@ -5,7 +5,7 @@ use crate::hmnn::codec::{Reader, Writer};
 use crate::hmnn::constants::{
     ANCHOR_LOCKS_MAGIC, DEFAULT_INITIAL_ALLOWANCE, DELTA_PAGE_MAGIC, HMNN_ANCHOR_PARAMS_LEN,
     HMNN_PEER_HTTP_V1_DOMAIN, LARGE_INITIAL_ALLOWANCE, LOCK_BATCH_REQ_MAGIC, LOCK_BATCH_RESP_MAGIC,
-    MAX_BATCH_ENTRIES, MAX_SNAPSHOT_PAGE_BYTES, SNAPSHOT_PAGE_MAGIC,
+    MAX_BATCH_ENTRIES, MAX_SNAPSHOT_PAGE_BYTES, MAX_SPLITS_PER_PATH, SNAPSHOT_PAGE_MAGIC,
 };
 use crate::hmnn::error::HmnnWireError;
 use crate::hmnn::governance::{
@@ -471,9 +471,28 @@ fn validate_slot_state_fields(
             }
         }
         WireSlotStateTag::Conflict | WireSlotStateTag::DualQcLocked => {
-            if entry_b.is_none() || commit_qc.is_some() {
+            let Some(b) = entry_b else {
                 return Err(HmnnWireError::InvalidBatch(
                     "Conflict/DualQcLocked slot view requires entry_b without commit_qc",
+                ));
+            };
+            if commit_qc.is_some() {
+                return Err(HmnnWireError::InvalidBatch(
+                    "Conflict/DualQcLocked slot view requires entry_b without commit_qc",
+                ));
+            }
+            if b.slot != entry_a.slot || b.depth != entry_a.depth {
+                return Err(HmnnWireError::InvalidBatch(
+                    "Conflict/DualQcLocked entry_b slot or depth mismatches entry_a",
+                ));
+            }
+            let hash_a = entry_a
+                .entry_hash()
+                .map_err(HmnnWireError::InvalidLockEntry)?;
+            let hash_b = b.entry_hash().map_err(HmnnWireError::InvalidLockEntry)?;
+            if hash_a == hash_b {
+                return Err(HmnnWireError::InvalidBatch(
+                    "Conflict/DualQcLocked entries must have distinct entry_hash",
                 ));
             }
         }
@@ -505,6 +524,8 @@ pub struct DeltaRecord {
     pub initial_allowance: u8,
     /// Deterministic `branch_allowance` stored at commit.
     pub branch_allowance: u8,
+    /// Accounted `T(q)` weight units recorded at original commit (`0` for free hops).
+    pub accounted_weight_units: u16,
     /// Compact Zero-PII stamp attribution (`WP-2.5`).
     pub stamp_origin: SlotStampOrigin,
     /// Preserved `StampAttachment` for unfinalized stamped entries.
@@ -561,7 +582,8 @@ impl DeltaPageResponse {
             );
             w.write_u8(rec.initial_allowance);
             w.write_u8(rec.branch_allowance);
-            rec.stamp_origin.encode_into(&mut w);
+            w.write_u16(rec.accounted_weight_units);
+            rec.stamp_origin.encode_into(&mut w)?;
             match &rec.stamp_attachment {
                 Some(st) => {
                     w.write_u8(1);
@@ -613,7 +635,21 @@ impl DeltaPageResponse {
                 return Err(HmnnWireError::NonZeroPowNonce(lock_entry.pow_nonce));
             }
             let initial_allowance = r.read_u8()?;
+            if lock_entry.depth == 0 {
+                if initial_allowance != DEFAULT_INITIAL_ALLOWANCE
+                    && initial_allowance != LARGE_INITIAL_ALLOWANCE
+                {
+                    return Err(HmnnWireError::InvalidAllowance(
+                        "depth 0 delta item requires initial_allowance 127 or 255",
+                    ));
+                }
+            } else if initial_allowance != 0 {
+                return Err(HmnnWireError::InvalidAllowance(
+                    "depth >= 1 delta item must have initial_allowance == 0",
+                ));
+            }
             let branch_allowance = r.read_u8()?;
+            let accounted_weight_units = r.read_u16()?;
             let stamp_origin = SlotStampOrigin::decode_from(&mut r)?;
             let stamp_attachment = if r.read_bool_u8()? {
                 Some(StampAttachment::decode_from(&mut r)?)
@@ -633,6 +669,7 @@ impl DeltaPageResponse {
                 lock_entry,
                 initial_allowance,
                 branch_allowance,
+                accounted_weight_units,
                 stamp_origin,
                 stamp_attachment,
                 commit_qc,
@@ -664,6 +701,8 @@ pub struct SnapshotSlotRecord {
     pub branch_allowance: u8,
     /// Stored `path_split_count`.
     pub path_split_count: u8,
+    /// Accounted `T(q)` weight units recorded at original commit (`0` for free hops).
+    pub accounted_weight_units: u16,
     /// Compact Zero-PII stamp attribution (`WP-2.5`).
     pub stamp_origin: SlotStampOrigin,
     /// Primary `LockEntry`.
@@ -710,7 +749,8 @@ impl SnapshotPageResponse {
             w.write_u8(rec.state as u8);
             w.write_u8(rec.branch_allowance);
             w.write_u8(rec.path_split_count);
-            rec.stamp_origin.encode_into(&mut w);
+            w.write_u16(rec.accounted_weight_units);
+            rec.stamp_origin.encode_into(&mut w)?;
             w.write_fixed(
                 &rec.entry_a
                     .to_wire_bytes()
@@ -776,6 +816,12 @@ impl SnapshotPageResponse {
             let state = WireSlotStateTag::from_u8(r.read_u8()?)?;
             let branch_allowance = r.read_u8()?;
             let path_split_count = r.read_u8()?;
+            if path_split_count > MAX_SPLITS_PER_PATH {
+                return Err(HmnnWireError::InvalidAllowance(
+                    "snapshot path_split_count exceeds MAX_SPLITS_PER_PATH (6)",
+                ));
+            }
+            let accounted_weight_units = r.read_u16()?;
             let stamp_origin = SlotStampOrigin::decode_from(&mut r)?;
             let entry_a = LockEntry::from_wire_bytes(&r.read_fixed::<LOCK_ENTRY_WIRE_LEN>()?)
                 .map_err(HmnnWireError::InvalidLockEntry)?;
@@ -799,6 +845,7 @@ impl SnapshotPageResponse {
                 state,
                 branch_allowance,
                 path_split_count,
+                accounted_weight_units,
                 stamp_origin,
                 entry_a,
                 entry_b,

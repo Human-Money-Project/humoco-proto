@@ -1,14 +1,16 @@
 //! K2 Roaming certificates (`143 B`), server-pinned `RoamingPass`, monotonic `RoamingDebitReceipt`,
 //! instant `RoamingPassVoidReceipt`, `RoamingSettlementProof`, and signed `OnboardingManifest` (`WP-2.4` / `WP-2.5`).
 
+use crate::hmnn::allowance::epoch_month_of_utc_secs;
 use crate::hmnn::codec::{validate_operator_url, Reader, Writer};
 use crate::hmnn::constants::{
     HMNN_ONBOARDING_V1_DOMAIN, HMNN_ROAM_CERT_V1_DOMAIN, HMNN_ROAM_DEBIT_V1_DOMAIN,
-    HMNN_ROAM_PASS_V1_DOMAIN, HMNN_ROAM_VOID_V1_DOMAIN, MAX_ROAMING_PASS_UNITS,
-    ROAMING_ISSUER_CERT_LEN, ROAMING_PURPOSE_BOTH, ROAMING_PURPOSE_CREATE, ROAMING_PURPOSE_POSTAGE,
+    HMNN_ROAM_PASS_V1_DOMAIN, HMNN_ROAM_VOID_V1_DOMAIN, LIVE_CLOCK_SKEW_SECS,
+    MAX_ROAMING_PASS_UNITS, ROAMING_ISSUER_CERT_LEN, ROAMING_PURPOSE_BOTH, ROAMING_PURPOSE_CREATE,
+    ROAMING_PURPOSE_POSTAGE,
 };
 use crate::hmnn::error::HmnnWireError;
-use crate::hmnn::stamp::{DelegationCert, StampPurpose};
+use crate::hmnn::stamp::{DelegationCert, StampPurpose, StampTrustPolicy};
 use crate::{serde_hex_32, serde_hex_64, verify_ed25519_strict};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
@@ -136,6 +138,40 @@ impl RoamingIssuerCert {
         Ok(())
     }
 
+    /// Verifies `issuer_cell_id`, `roam_cert_seq`, revocations, month expiration, and `root_sig` against a [`StampTrustPolicy`].
+    pub fn verify_with_policy(
+        &self,
+        policy: &StampTrustPolicy<'_>,
+        check_roaming_origin_revocation: bool,
+        now_utc_secs: u64,
+    ) -> Result<(), HmnnWireError> {
+        let digest = self.digest()?;
+        if self.issuer_cell_id != policy.cell_id {
+            return Err(HmnnWireError::InvalidStamp(
+                "RoamingIssuerCert issuer_cell_id mismatch",
+            ));
+        }
+        policy.check_cert_seq_allowed(
+            self.server_id,
+            self.roam_cert_seq,
+            check_roaming_origin_revocation,
+        )?;
+        let now_month = epoch_month_of_utc_secs(now_utc_secs)?;
+        if self.valid_until_month < now_month {
+            return Err(HmnnWireError::InvalidStamp(
+                "RoamingIssuerCert is expired",
+            ));
+        }
+        policy
+            .verify_root_sig_with_overlap(
+                &digest,
+                &self.root_sig,
+                Some(self.valid_until_month),
+                now_utc_secs,
+            )
+            .map_err(|_| HmnnWireError::InvalidStamp("invalid RoamingIssuerCert root_sig"))
+    }
+
     /// Verifies `root_sig` against current `root_stamp_pub` or valid `prev_root_stamp_pub` overlap.
     pub fn verify_with_roster_or_overlap(
         &self,
@@ -199,6 +235,54 @@ pub struct IssuerCertBundle {
 }
 
 impl IssuerCertBundle {
+    /// Verifies pair matching, `min_cert_seq`, revocations, expiry, and `root_sig` against a [`StampTrustPolicy`].
+    pub fn validate_pair_with_policy(
+        &self,
+        policy: &StampTrustPolicy<'_>,
+        now_utc_secs: u64,
+    ) -> Result<(), HmnnWireError> {
+        self.delegation_cert.validate_fields()?;
+        self.roaming_cert.validate_fields()?;
+        if self.delegation_cert.issuer_cell_id != self.roaming_cert.issuer_cell_id {
+            return Err(HmnnWireError::InvalidStamp(
+                "IssuerCertBundle issuer_cell_id mismatch",
+            ));
+        }
+        if self.delegation_cert.server_id != self.roaming_cert.server_id {
+            return Err(HmnnWireError::InvalidStamp(
+                "IssuerCertBundle server_id mismatch",
+            ));
+        }
+        if self.delegation_cert.valid_from_month != self.roaming_cert.valid_from_month
+            || self.delegation_cert.valid_until_month != self.roaming_cert.valid_until_month
+        {
+            return Err(HmnnWireError::InvalidStamp(
+                "IssuerCertBundle validity window mismatch",
+            ));
+        }
+        if self.delegation_cert.issuer_cell_id != policy.cell_id {
+            return Err(HmnnWireError::InvalidStamp(
+                "IssuerCertBundle issuer_cell_id mismatches policy",
+            ));
+        }
+        policy.check_cert_seq_allowed(
+            self.delegation_cert.server_id,
+            self.delegation_cert.cert_seq,
+            false,
+        )?;
+        let deleg_digest = self.delegation_cert.digest()?;
+        policy
+            .verify_root_sig_with_overlap(
+                &deleg_digest,
+                &self.delegation_cert.root_sig,
+                Some(self.delegation_cert.valid_until_month),
+                now_utc_secs,
+            )
+            .map_err(|_| HmnnWireError::InvalidStamp("invalid DelegationCert root_sig"))?;
+        self.roaming_cert
+            .verify_with_policy(policy, false, now_utc_secs)
+    }
+
     /// Validates pairing invariants (`issuer_cell_id`, `server_id`, validity window) and root signatures.
     pub fn validate_pair(
         &self,
@@ -655,6 +739,11 @@ impl OnboardingManifest {
         if self.version != 1 {
             return Err(HmnnWireError::UnsupportedVersion(u16::from(self.version)));
         }
+        if self.cell_tier > 2 {
+            return Err(HmnnWireError::InvalidDirectory(
+                "OnboardingManifest cell_tier must be 0, 1, or 2",
+            ));
+        }
         if self.description.len() > 256 || self.description.bytes().any(|b| b < 0x20) {
             return Err(HmnnWireError::InvalidString);
         }
@@ -751,25 +840,25 @@ impl OnboardingManifest {
         Ok(m)
     }
 
-    /// Verifies `OnboardingManifest` body and cold `root_sig` against `root_stamp_pub` (or overlap key).
+    /// Verifies `OnboardingManifest` body, `network_id`, `issued_at <= now + 15m`, and cold `root_sig`
+    /// against `policy` (checking `now_month <= until_month` on `prev_root_stamp_pub` overlap).
     pub fn verify(
         &self,
-        root_stamp_pub: &[u8; 32],
-        prev_root_stamp_pub: Option<([u8; 32], u16)>,
+        policy: &StampTrustPolicy<'_>,
+        now_utc_secs: u64,
     ) -> Result<(), HmnnWireError> {
         let digest = self.signing_digest()?;
-        if verify_ed25519_strict(root_stamp_pub, &digest, &self.root_sig) {
-            return Ok(());
+        if self.network_id != policy.cell_id {
+            return Err(HmnnWireError::InvalidDirectory(
+                "OnboardingManifest network_id mismatches policy",
+            ));
         }
-        if let Some((prev_pub, until_month)) = prev_root_stamp_pub {
-            let manifest_month = crate::hmnn::allowance::epoch_month_of_utc_secs(self.issued_at)?;
-            if manifest_month <= until_month
-                && verify_ed25519_strict(&prev_pub, &digest, &self.root_sig)
-            {
-                return Ok(());
-            }
+        if self.issued_at > now_utc_secs.saturating_add(LIVE_CLOCK_SKEW_SECS) {
+            return Err(HmnnWireError::InvalidDirectory(
+                "OnboardingManifest issued_at exceeds current UTC + 15m skew",
+            ));
         }
-        Err(HmnnWireError::InvalidSignature)
+        policy.verify_root_sig_with_overlap(&digest, &self.root_sig, None, now_utc_secs)
     }
 }
 

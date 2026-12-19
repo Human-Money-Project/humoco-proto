@@ -1,7 +1,7 @@
 //! Blind `cell_stamp`, `141B DelegationCert`, Ristretto255 attribute key-tweaking,
 //! and ROS-safe 4-clause Blind Schnorr signatures (`SPEC.md` §5.2).
 
-use crate::hmnn::allowance::is_valid_stamp_epoch_month;
+use crate::hmnn::allowance::{epoch_month_of_utc_secs, is_valid_stamp_epoch_month};
 use crate::hmnn::codec::{Reader, Writer};
 use crate::hmnn::constants::{
     BLIND_SCHNORR_STAMP_LEN, CREATE_WEIGHT_CLASSES, DELEGATION_CERT_LEN,
@@ -10,7 +10,7 @@ use crate::hmnn::constants::{
     POSTAGE_WEIGHT_CLASSES,
 };
 use crate::hmnn::error::HmnnWireError;
-use crate::hmnn::governance::{AlliedCellEntry, CellStatus};
+use crate::hmnn::governance::{AlliedCellEntry, CellStatus, RosterCheckpoint};
 use crate::{serde_hex_32, serde_hex_64, verify_ed25519_strict};
 use curve25519_dalek::{
     constants::RISTRETTO_BASEPOINT_POINT,
@@ -22,6 +22,109 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
+use zeroize::Zeroize;
+
+/// Unified borrowed trust policy for verifying `DelegationCert`, `RoamingIssuerCert`,
+/// `IssuerCertBundle`, and `OnboardingManifest` against a cell roster or directory entry.
+#[derive(Clone, Copy, Debug)]
+pub struct StampTrustPolicy<'a> {
+    /// Expected issuing cell identifier (`network_id`).
+    pub cell_id: [u8; 32],
+    /// Current active cold `root_stamp_pub`.
+    pub root_stamp_pub: [u8; 32],
+    /// Optional overlapping previous `(root_stamp_pub, valid_until_month)` during key rotation.
+    pub prev_root_stamp_pub: Option<([u8; 32], u16)>,
+    /// Minimum accepted certificate sequence (`0d` emergency kill floor).
+    pub min_cert_seq: u32,
+    /// Per-server full revocations `(server_id, min_cert_seq)`.
+    pub revoked_servers: &'a [(u16, u32)],
+    /// Per-server roaming-origin-only revocations `(server_id, min_roam_cert_seq)`.
+    pub revoked_roaming_origins: &'a [(u16, u32)],
+}
+
+impl<'a> StampTrustPolicy<'a> {
+    /// Builds a `StampTrustPolicy` directly from an active `RosterCheckpoint`.
+    pub fn from_roster(roster: &'a RosterCheckpoint) -> Self {
+        Self {
+            cell_id: roster.network_id,
+            root_stamp_pub: roster.root_stamp_pub,
+            prev_root_stamp_pub: roster.prev_root_stamp_pub,
+            min_cert_seq: roster.min_cert_seq,
+            revoked_servers: &roster.revoked_servers,
+            revoked_roaming_origins: &roster.revoked_roaming_origins,
+        }
+    }
+
+    /// Builds a `StampTrustPolicy` from a federation directory `AlliedCellEntry`.
+    pub fn from_allied_entry(entry: &'a AlliedCellEntry) -> Self {
+        Self {
+            cell_id: entry.cell_id,
+            root_stamp_pub: entry.root_stamp_pub,
+            prev_root_stamp_pub: entry.prev_root_stamp_pub,
+            min_cert_seq: entry.min_cert_seq,
+            revoked_servers: &entry.revoked_servers,
+            revoked_roaming_origins: &[],
+        }
+    }
+
+    /// Verifies `cert_seq` against `min_cert_seq`, `revoked_servers`, and optionally `revoked_roaming_origins`.
+    pub fn check_cert_seq_allowed(
+        &self,
+        server_id: u16,
+        cert_seq: u32,
+        check_roaming_origin: bool,
+    ) -> Result<(), HmnnWireError> {
+        if cert_seq < self.min_cert_seq {
+            return Err(HmnnWireError::InvalidStamp(
+                "DelegationCert cert_seq revoked below min_cert_seq",
+            ));
+        }
+        if self
+            .revoked_servers
+            .iter()
+            .any(|&(sid, min_seq)| sid == server_id && cert_seq < min_seq)
+        {
+            return Err(HmnnWireError::InvalidStamp(
+                "DelegationCert server_id revoked in cell/directory",
+            ));
+        }
+        if check_roaming_origin
+            && self
+                .revoked_roaming_origins
+                .iter()
+                .any(|&(sid, min_seq)| sid == server_id && cert_seq < min_seq)
+        {
+            return Err(HmnnWireError::InvalidStamp(
+                "server_id roaming origin revoked in cell/directory",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verifies an Ed25519 signature over `digest` against `root_stamp_pub` or active `prev_root_stamp_pub` overlap.
+    pub(crate) fn verify_root_sig_with_overlap(
+        &self,
+        digest: &[u8; 32],
+        sig: &[u8; 64],
+        cert_valid_until_month: Option<u16>,
+        now_utc_secs: u64,
+    ) -> Result<(), HmnnWireError> {
+        if verify_ed25519_strict(&self.root_stamp_pub, digest, sig) {
+            return Ok(());
+        }
+        if let Some((prev_pub, until_month)) = self.prev_root_stamp_pub {
+            let now_month = epoch_month_of_utc_secs(now_utc_secs)?;
+            let cert_ok = cert_valid_until_month.is_none_or(|v| v <= until_month);
+            if now_month <= until_month
+                && cert_ok
+                && verify_ed25519_strict(&prev_pub, digest, sig)
+            {
+                return Ok(());
+            }
+        }
+        Err(HmnnWireError::InvalidSignature)
+    }
+}
 
 /// Blind stamp purpose (`SPEC.md` §5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,15 +267,10 @@ impl DelegationCert {
         Ok(())
     }
 
-    /// Fail-closed pre-Round-2 verification for stamp requests (`server_id`, epoch month window,
-    /// optional `home_cell_id` binding, cross-cell `CREATE` prohibition, optional `expected_server_id`,
-    /// and cold `root_pub` or valid `prev_root_pub` overlap signature).
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_for_stamp_request(
+    /// Fail-closed pre-Round-2 verification against a unified [`StampTrustPolicy`].
+    pub fn verify_for_stamp_request_with_policy(
         &self,
-        root_pub: &[u8; 32],
-        prev_root_pub: Option<([u8; 32], u16)>,
-        home_cell_id: Option<&[u8; 32]>,
+        policy: &StampTrustPolicy<'_>,
         target_cell_id: &[u8; 32],
         purpose: StampPurpose,
         epoch_month: u16,
@@ -190,12 +288,10 @@ impl DelegationCert {
                 "DelegationCert is not valid for requested epoch_month",
             ));
         }
-        if let Some(home) = home_cell_id {
-            if self.issuer_cell_id != *home {
-                return Err(HmnnWireError::InvalidStamp(
-                    "DelegationCert issuer_cell_id mismatches home cell",
-                ));
-            }
+        if self.issuer_cell_id != policy.cell_id {
+            return Err(HmnnWireError::InvalidStamp(
+                "DelegationCert issuer_cell_id mismatches home cell",
+            ));
         }
         if purpose == StampPurpose::Create && self.issuer_cell_id != *target_cell_id {
             return Err(HmnnWireError::InvalidStamp(
@@ -209,15 +305,47 @@ impl DelegationCert {
                 ));
             }
         }
-        let sig_ok = self.verify_with_root_key(root_pub).is_ok()
-            || prev_root_pub.is_some_and(|(prev_pub, until_month)| {
-                self.valid_until_month <= until_month
-                    && self.verify_with_root_key(&prev_pub).is_ok()
-            });
-        if !sig_ok {
-            return Err(HmnnWireError::InvalidSignature);
-        }
-        Ok(())
+        policy.check_cert_seq_allowed(self.server_id, self.cert_seq, false)?;
+        let digest = self.digest()?;
+        policy.verify_root_sig_with_overlap(
+            &digest,
+            &self.root_sig,
+            Some(self.valid_until_month),
+            now_utc_secs,
+        )
+    }
+
+    /// Fail-closed pre-Round-2 verification for stamp requests (`server_id`, epoch month window,
+    /// optional `home_cell_id` binding, cross-cell `CREATE` prohibition, optional `expected_server_id`,
+    /// and cold `root_pub` or valid `prev_root_pub` overlap signature).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_for_stamp_request(
+        &self,
+        root_pub: &[u8; 32],
+        prev_root_pub: Option<([u8; 32], u16)>,
+        home_cell_id: Option<&[u8; 32]>,
+        target_cell_id: &[u8; 32],
+        purpose: StampPurpose,
+        epoch_month: u16,
+        expected_server_id: Option<u16>,
+        now_utc_secs: u64,
+    ) -> Result<(), HmnnWireError> {
+        let policy = StampTrustPolicy {
+            cell_id: home_cell_id.copied().unwrap_or(self.issuer_cell_id),
+            root_stamp_pub: *root_pub,
+            prev_root_stamp_pub: prev_root_pub,
+            min_cert_seq: 0,
+            revoked_servers: &[],
+            revoked_roaming_origins: &[],
+        };
+        self.verify_for_stamp_request_with_policy(
+            &policy,
+            target_cell_id,
+            purpose,
+            epoch_month,
+            expected_server_id,
+            now_utc_secs,
+        )
     }
 
     /// Encodes the exact 141-byte packed format.
@@ -424,8 +552,10 @@ pub struct ClauseCommitmentSet {
     pub commitments: [[u8; 32]; 4],
 }
 
-/// Server-side secret nonces retained briefly until `POST /v1/stamp/issue` consumes the session.
-#[derive(Clone, Debug)]
+/// Server-side affine single-use secret nonces retained briefly until `POST /v1/stamp/issue` consumes the session.
+///
+/// Intentionally NOT `Clone` so concurrent handlers cannot reuse nonces (`NODE-ENG-F1`).
+/// Zeroizes all secret scalars automatically on drop.
 pub struct IssuerSessionNonces {
     /// Attribute-bound purpose.
     pub purpose: StampPurpose,
@@ -435,6 +565,25 @@ pub struct IssuerSessionNonces {
     pub weight_class: u16,
     /// Four secret nonces `k_0..k_3`.
     pub nonces: [Scalar; 4],
+}
+
+impl std::fmt::Debug for IssuerSessionNonces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuerSessionNonces")
+            .field("purpose", &self.purpose)
+            .field("epoch_month", &self.epoch_month)
+            .field("weight_class", &self.weight_class)
+            .field("nonces", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for IssuerSessionNonces {
+    fn drop(&mut self) {
+        for n in &mut self.nonces {
+            n.zeroize();
+        }
+    }
 }
 
 /// Client-side Round-1 request sent to `POST /v1/stamp/issue`.
@@ -457,7 +606,19 @@ impl BlindedClauseRequest {
         out
     }
 
-    /// Decodes `144` bytes into `BlindedClauseRequest`.
+    /// Validates that all 4 blinded challenge scalars are canonically encoded.
+    pub fn validate_challenges(&self) -> Result<[Scalar; 4], HmnnWireError> {
+        let mut parsed = [Scalar::ZERO; 4];
+        for (i, c_bytes) in self.challenges.iter().enumerate() {
+            let c_opt: Option<Scalar> = Scalar::from_canonical_bytes(*c_bytes).into();
+            parsed[i] = c_opt.ok_or(HmnnWireError::InvalidStamp(
+                "non-canonical blinded challenge scalar",
+            ))?;
+        }
+        Ok(parsed)
+    }
+
+    /// Strictly decodes `144` bytes into `BlindedClauseRequest`.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, HmnnWireError> {
         if bytes.len() != 144 {
             return Err(HmnnWireError::InvalidStamp(
@@ -515,13 +676,35 @@ impl BlindedClauseResponse {
 }
 
 /// Client blinding state kept in memory during the 1-step stamp exchange.
-#[derive(Clone, Debug)]
+///
+/// Zeroizes secret blinding scalars `alphas` and `salts` automatically on drop.
+#[derive(Clone)]
 pub struct BlindSigningState {
     alphas: [Scalar; 4],
     r_primes: [[u8; 32]; 4],
     salts: [[u8; 32]; 4],
     p_attr: RistrettoPoint,
     msg_h: [u8; 32],
+}
+
+impl std::fmt::Debug for BlindSigningState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlindSigningState")
+            .field("alphas", &"<redacted>")
+            .field("salts", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for BlindSigningState {
+    fn drop(&mut self) {
+        for a in &mut self.alphas {
+            a.zeroize();
+        }
+        for s in &mut self.salts {
+            s.zeroize();
+        }
+    }
 }
 
 /// Generates server-side 4-clause commitments and secret nonces.
@@ -614,13 +797,7 @@ pub fn issuer_sign_blinded_clause<R: RngCore + CryptoRng>(
     x_attr: &Scalar,
     req: &BlindedClauseRequest,
 ) -> Result<BlindedClauseResponse, HmnnWireError> {
-    let mut parsed = [Scalar::ZERO; 4];
-    for (i, c_bytes) in req.challenges.iter().enumerate() {
-        let c_opt: Option<Scalar> = Scalar::from_canonical_bytes(*c_bytes).into();
-        parsed[i] = c_opt.ok_or(HmnnWireError::InvalidStamp(
-            "non-canonical blinded challenge scalar",
-        ))?;
-    }
+    let parsed = req.validate_challenges()?;
     let b = (rng.next_u32() % 4) as usize;
     let c_b = parsed[b];
     let s_b = session.nonces[b] + c_b * x_attr;
@@ -779,20 +956,8 @@ impl StampAttachment {
                 "weight_class invalid for purpose",
             ));
         }
-        if self.cert.cert_seq < issuer_entry.min_cert_seq {
-            return Err(HmnnWireError::InvalidStamp(
-                "DelegationCert cert_seq revoked below min_cert_seq",
-            ));
-        }
-        if issuer_entry
-            .revoked_servers
-            .iter()
-            .any(|&(sid, min_seq)| sid == self.cert.server_id && self.cert.cert_seq < min_seq)
-        {
-            return Err(HmnnWireError::InvalidStamp(
-                "DelegationCert server_id revoked in cell/directory",
-            ));
-        }
+        let policy = StampTrustPolicy::from_allied_entry(issuer_entry);
+        policy.check_cert_seq_allowed(self.cert.server_id, self.cert.cert_seq, false)?;
         if self.epoch_month < self.cert.valid_from_month
             || self.epoch_month > self.cert.valid_until_month
         {
@@ -805,20 +970,13 @@ impl StampAttachment {
                 "stamp epoch_month outside UTC +7d/+24h grace window",
             ));
         }
-        let cert_sig_ok = self
-            .cert
-            .verify_with_root_key(&issuer_entry.root_stamp_pub)
-            .is_ok()
-            || matches!(
-                issuer_entry.prev_root_stamp_pub,
-                Some((prev_pub, until_month))
-                    if self.cert.valid_until_month <= until_month
-                        && self.cert.verify_with_root_key(&prev_pub).is_ok()
-            );
-        if !cert_sig_ok {
-            self.cert
-                .verify_with_root_key(&issuer_entry.root_stamp_pub)?;
-        }
+        let cert_digest = self.cert.digest()?;
+        policy.verify_root_sig_with_overlap(
+            &cert_digest,
+            &self.cert.root_sig,
+            Some(self.cert.valid_until_month),
+            now_utc_secs,
+        )?;
         let p_attr = derive_tweaked_pubkey(
             &self.cert.server_base_pub,
             self.purpose,

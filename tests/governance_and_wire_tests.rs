@@ -401,6 +401,7 @@ fn proto_wire_decoders_reject_inflated_counts_and_nonzero_pow() {
             state: WireSlotStateTag::FirstWrite,
             branch_allowance: 127,
             path_split_count: 0,
+            accounted_weight_units: 0,
             stamp_origin: SlotStampOrigin::None,
             entry_a: good_entry,
             entry_b: None,
@@ -821,11 +822,19 @@ fn proto_phase2_onboarding_manifest_and_stamp_auth_json() {
         &root_sk,
     )
     .unwrap();
-    manifest.verify(&root_pub, None).unwrap();
+    let policy = StampTrustPolicy {
+        cell_id: net_id,
+        root_stamp_pub: root_pub,
+        prev_root_stamp_pub: None,
+        min_cert_seq: 1,
+        revoked_servers: &[],
+        revoked_roaming_origins: &[],
+    };
+    manifest.verify(&policy, 1_797_000_000).unwrap();
 
     manifest.description = "Evil".to_string();
     assert_eq!(
-        manifest.verify(&root_pub, None),
+        manifest.verify(&policy, 1_797_000_000),
         Err(HmnnWireError::InvalidSignature)
     );
 
@@ -950,7 +959,15 @@ fn proto_verify_roster_chain_and_manifest_overlap_and_server_id_symmetry() {
         &old_sk,
     )
     .unwrap();
-    m_ok.verify(&new_pub, Some((old_pub, oct_m))).unwrap();
+    let overlap_policy = StampTrustPolicy {
+        cell_id: net_id,
+        root_stamp_pub: new_pub,
+        prev_root_stamp_pub: Some((old_pub, oct_m)),
+        min_cert_seq: 1,
+        revoked_servers: &[],
+        revoked_roaming_origins: &[],
+    };
+    m_ok.verify(&overlap_policy, oct_ts).unwrap();
 
     let m_expired = OnboardingManifest::create_signed(
         net_id,
@@ -968,7 +985,12 @@ fn proto_verify_roster_chain_and_manifest_overlap_and_server_id_symmetry() {
     )
     .unwrap();
     assert_eq!(
-        m_expired.verify(&new_pub, Some((old_pub, oct_m))),
+        m_expired.verify(&overlap_policy, nov_ts),
+        Err(HmnnWireError::InvalidSignature)
+    );
+    // PROTO-F5: backdated manifest verified in nov_ts must STILL fail!
+    assert_eq!(
+        m_ok.verify(&overlap_policy, nov_ts),
         Err(HmnnWireError::InvalidSignature)
     );
 
