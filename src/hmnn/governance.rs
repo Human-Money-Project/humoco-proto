@@ -1646,6 +1646,11 @@ impl FederationRoster {
                 "FederationRoster epoch_id must increment by 1",
             ));
         }
+        if self.issued_at < prev.issued_at {
+            return Err(HmnnWireError::InvalidRoster(
+                "FederationRoster issued_at must be monotonic",
+            ));
+        }
         if self.prev_roster_hash != prev.roster_hash()? {
             return Err(HmnnWireError::InvalidRoster(
                 "FederationRoster prev_roster_hash mismatch",

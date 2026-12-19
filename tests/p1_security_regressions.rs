@@ -464,3 +464,152 @@ fn p1_proto_f10_origin_zero_and_invalid_quarter_and_split_count_rejected() {
         ))
     );
 }
+
+#[test]
+fn p1_fix_round_overlap_grace_blinded_request_finalized_qc_and_fed_roster_issued_at() {
+    // 1. +7d UTC month-boundary grace window for prev_root_stamp_pub on DelegationCert (Some(until))
+    let prev_root = det_key(91);
+    let new_root = det_key(92);
+    let home = [0x22; 32];
+    let oct = encode_epoch_month(2026, 10).unwrap();
+    let nov_start = ymd_first_utc_secs(2026, 11).unwrap();
+    let base_pub = (Scalar::from(9u64) * RISTRETTO_BASEPOINT_POINT)
+        .compress()
+        .to_bytes();
+    let cert = DelegationCert::create_signed(home, 1, 1, oct, oct, 2_500, base_pub, &prev_root).unwrap();
+    let policy = StampTrustPolicy {
+        cell_id: home,
+        root_stamp_pub: new_root.verifying_key().to_bytes(),
+        prev_root_stamp_pub: Some((prev_root.verifying_key().to_bytes(), oct)),
+        min_cert_seq: 1,
+        revoked_servers: &[],
+        revoked_roaming_origins: &[],
+    };
+    // Within +7d grace (Nov 2) -> accepted
+    assert!(cert
+        .verify_for_stamp_request_with_policy(&policy, &home, StampPurpose::Postage, oct, Some(1), nov_start + 86_400)
+        .is_ok());
+    // Past +7d grace (Nov 8) -> rejected by UTC stamp window
+    assert_eq!(
+        cert.verify_for_stamp_request_with_policy(&policy, &home, StampPurpose::Postage, oct, Some(1), nov_start + 7 * 86_400),
+        Err(HmnnWireError::InvalidStamp(
+            "requested epoch_month is outside current/grace UTC stamp window"
+        ))
+    );
+    // Past +7d grace with cert spanning Nov also rejected on overlap (cert_valid_until_month > until_month)
+    let cert_nov = DelegationCert::create_signed(home, 1, 1, oct, oct + 1, 2_500, base_pub, &prev_root).unwrap();
+    assert_eq!(
+        cert_nov.verify_for_stamp_request_with_policy(&policy, &home, StampPurpose::Postage, oct + 1, Some(1), nov_start + 86_400),
+        Err(HmnnWireError::InvalidSignature)
+    );
+    // OnboardingManifest (cert_valid_until_month == None) remains strict after month rollover
+    let manifest = OnboardingManifest::create_signed(
+        home,
+        1,
+        nov_start + 100,
+        0,
+        "Test Cell".to_string(),
+        vec![],
+        &prev_root,
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.verify(&policy, nov_start + 86_400),
+        Err(HmnnWireError::InvalidSignature)
+    );
+
+    // 2. BlindedClauseRequest::from_bytes rejects non-canonical challenge scalar
+    let mut bad_req = [0u8; 144];
+    bad_req[16..48].fill(0xFF);
+    assert_eq!(
+        BlindedClauseRequest::from_bytes(&bad_req),
+        Err(HmnnWireError::InvalidStamp("non-canonical blinded challenge scalar"))
+    );
+
+    // 3. Finalized SnapshotPageResponse rejects mismatched commit_qc entry_hash / slot
+    let (nid, _r0, _gov_sks, _lock_sks) = build_cell(4, nov_start);
+    let (params, entry_a) = make_entry(nid, 40, 0);
+    let (_params2, entry_other) = make_entry(nid, 42, 0);
+    let wrong_hash = entry_other.entry_hash().unwrap();
+    let bad_qc = CommitQc {
+        network_id: nid,
+        epoch_id: 0,
+        slot: entry_a.slot,
+        entry_hash: wrong_hash,
+        quorum_sigs: QuorumSigBundle {
+            signer_bitmap: 0b0111,
+            sigs: vec![[0u8; 64]; 3],
+        },
+    };
+    let bad_snap = SnapshotPageResponse {
+        version: 1,
+        epoch_id: 0,
+        next_cursor: 0,
+        has_more: false,
+        records: vec![SnapshotSlotRecord {
+            bucket: params.anchor_id()[0],
+            anchor_params: params,
+            state: WireSlotStateTag::Finalized,
+            branch_allowance: 127,
+            path_split_count: 0,
+            accounted_weight_units: 0,
+            stamp_origin: SlotStampOrigin::None,
+            entry_a,
+            entry_b: None,
+            commit_qc: Some(bad_qc),
+        }],
+    }
+    .to_bytes()
+    .unwrap();
+    assert_eq!(
+        SnapshotPageResponse::from_bytes(&bad_snap),
+        Err(HmnnWireError::InvalidBatch(
+            "Finalized commit_qc slot or entry_hash mismatches entry_a"
+        ))
+    );
+
+    // 4. FederationRoster::verify_transition rejects non-monotonic issued_at
+    let g_sks: Vec<SigningKey> = (0..3).map(|i| det_key(120 + i)).collect();
+    let mut g_pubs: Vec<[u8; 32]> = g_sks.iter().map(|s| s.verifying_key().to_bytes()).collect();
+    g_pubs.sort();
+    let g_sk_refs: Vec<SigningKey> = g_pubs
+        .iter()
+        .map(|p| g_sks.iter().find(|s| &s.verifying_key().to_bytes() == p).unwrap().clone())
+        .collect();
+    let mut fed0 = FederationRoster {
+        federation_id: [0x55; 32],
+        epoch_id: 0,
+        prev_roster_hash: [0u8; 32],
+        issued_at: nov_start + 1_000,
+        valid_until: nov_start + ROSTER_MAX_VALIDITY_SECS,
+        gov_pubkeys: g_pubs.clone(),
+        gov_quorum_sigs: QuorumSigBundle {
+            signer_bitmap: 0,
+            sigs: Vec::new(),
+        },
+    };
+    let d0 = fed0.roster_hash().unwrap();
+    let pairs0: Vec<(usize, [u8; 64])> = (0..3).map(|i| (i, g_sk_refs[i].sign(&d0).to_bytes())).collect();
+    fed0.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(3, pairs0).unwrap();
+    let mut fed1 = FederationRoster {
+        federation_id: [0x55; 32],
+        epoch_id: 1,
+        prev_roster_hash: d0,
+        issued_at: nov_start + 999,
+        valid_until: nov_start + ROSTER_MAX_VALIDITY_SECS + 100,
+        gov_pubkeys: g_pubs,
+        gov_quorum_sigs: QuorumSigBundle {
+            signer_bitmap: 0,
+            sigs: Vec::new(),
+        },
+    };
+    let d1 = fed1.roster_hash().unwrap();
+    let pairs1: Vec<(usize, [u8; 64])> = (0..3).map(|i| (i, g_sk_refs[i].sign(&d1).to_bytes())).collect();
+    fed1.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(3, pairs1).unwrap();
+    assert_eq!(
+        fed1.verify_transition(&fed0, &[]),
+        Err(HmnnWireError::InvalidRoster(
+            "FederationRoster issued_at must be monotonic"
+        ))
+    );
+}

@@ -114,11 +114,15 @@ impl<'a> StampTrustPolicy<'a> {
         }
         if let Some((prev_pub, until_month)) = self.prev_root_stamp_pub {
             let now_month = epoch_month_of_utc_secs(now_utc_secs)?;
-            let cert_ok = cert_valid_until_month.is_none_or(|v| v <= until_month);
-            if now_month <= until_month
-                && cert_ok
-                && verify_ed25519_strict(&prev_pub, digest, sig)
-            {
+            let (time_ok, cert_ok) = match cert_valid_until_month {
+                Some(v) => (
+                    now_month <= until_month
+                        || is_valid_stamp_epoch_month(until_month, now_utc_secs),
+                    v <= until_month,
+                ),
+                None => (now_month <= until_month, true),
+            };
+            if time_ok && cert_ok && verify_ed25519_strict(&prev_pub, digest, sig) {
                 return Ok(());
             }
         }
@@ -631,10 +635,12 @@ impl BlindedClauseRequest {
         for (i, c) in challenges.iter_mut().enumerate() {
             c.copy_from_slice(&bytes[16 + i * 32..16 + (i + 1) * 32]);
         }
-        Ok(Self {
+        let req = Self {
             session_id,
             challenges,
-        })
+        };
+        req.validate_challenges()?;
+        Ok(req)
     }
 }
 

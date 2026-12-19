@@ -497,9 +497,22 @@ fn validate_slot_state_fields(
             }
         }
         WireSlotStateTag::Finalized => {
-            if entry_b.is_some() || commit_qc.is_none() {
+            if entry_b.is_some() {
                 return Err(HmnnWireError::InvalidBatch(
                     "Finalized slot view requires commit_qc without entry_b",
+                ));
+            }
+            let Some(qc) = commit_qc else {
+                return Err(HmnnWireError::InvalidBatch(
+                    "Finalized slot view requires commit_qc without entry_b",
+                ));
+            };
+            let hash_a = entry_a
+                .entry_hash()
+                .map_err(HmnnWireError::InvalidLockEntry)?;
+            if qc.slot != entry_a.slot || qc.entry_hash != hash_a {
+                return Err(HmnnWireError::InvalidBatch(
+                    "Finalized commit_qc slot or entry_hash mismatches entry_a",
                 ));
             }
         }
