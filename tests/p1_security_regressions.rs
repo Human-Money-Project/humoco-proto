@@ -15,7 +15,10 @@ fn det_key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
 }
 
-fn build_cell(n: usize, now_secs: u64) -> ([u8; 32], RosterCheckpoint, Vec<SigningKey>, Vec<SigningKey>) {
+fn build_cell(
+    n: usize,
+    now_secs: u64,
+) -> ([u8; 32], RosterCheckpoint, Vec<SigningKey>, Vec<SigningKey>) {
     let mut raw: Vec<(SigningKey, SigningKey, String)> = (0..n)
         .map(|i| {
             (
@@ -64,7 +67,9 @@ fn build_cell(n: usize, now_secs: u64) -> ([u8; 32], RosterCheckpoint, Vec<Signi
         },
     };
     let gov_refs: Vec<&SigningKey> = gov_sks.iter().collect();
-    let genesis = CellGenesis::create_signed(now_secs, [0x77; 32], "P1Cell".to_string(), r0, &gov_refs).unwrap();
+    let genesis =
+        CellGenesis::create_signed(now_secs, [0x77; 32], "P1Cell".to_string(), r0, &gov_refs)
+            .unwrap();
     let nid = genesis.verify().unwrap();
     (nid, genesis.initial_roster, gov_sks, lock_sks)
 }
@@ -154,7 +159,8 @@ fn p1_proto_f1_snapshot_digest_binds_anchor_id_and_path_split_count() {
 
     let mut anchor_tampered = base;
     anchor_tampered.anchor_id[31] ^= 1;
-    let (_, locks_anchor, _, root_anchor) = compute_snapshot_digests(&net, 1, &[anchor_tampered], &[]);
+    let (_, locks_anchor, _, root_anchor) =
+        compute_snapshot_digests(&net, 1, &[anchor_tampered], &[]);
     assert_ne!(locks_base, locks_anchor);
     assert_ne!(root_base, root_anchor);
 }
@@ -202,7 +208,8 @@ fn p1_proto_f3_f9_directory_n1_revocations_and_unique_cell_ids() {
             },
         };
         let d = r.digest();
-        r.cold_quorum_sigs = QuorumSigBundle::from_indexed_sigs(1, [(0, fed_sk.sign(&d).to_bytes())]).unwrap();
+        r.cold_quorum_sigs =
+            QuorumSigBundle::from_indexed_sigs(1, [(0, fed_sk.sign(&d).to_bytes())]).unwrap();
         r
     };
     let mut dir = FederationDirectory {
@@ -223,7 +230,8 @@ fn p1_proto_f3_f9_directory_n1_revocations_and_unique_cell_ids() {
         },
     };
     let d = dir.digest().unwrap();
-    dir.cold_quorum_sigs = QuorumSigBundle::from_indexed_sigs(1, [(0, fed_sk.sign(&d).to_bytes())]).unwrap();
+    dir.cold_quorum_sigs =
+        QuorumSigBundle::from_indexed_sigs(1, [(0, fed_sk.sign(&d).to_bytes())]).unwrap();
     let bytes = dir.to_bytes().unwrap();
     let decoded = FederationDirectory::from_bytes(&bytes).unwrap();
     assert_eq!(decoded.revocations.len(), 2);
@@ -261,7 +269,8 @@ fn p1_proto_f4_f6_f7_f8_governance_invariants() {
     r_bad_size.operators.truncate(4);
     let d = r_bad_size.roster_hash().unwrap();
     r_bad_size.gov_quorum_sigs =
-        QuorumSigBundle::from_indexed_sigs(7, (0..5).map(|i| (i, gov_sks[i].sign(&d).to_bytes()))).unwrap();
+        QuorumSigBundle::from_indexed_sigs(7, (0..5).map(|i| (i, gov_sks[i].sign(&d).to_bytes())))
+            .unwrap();
     assert_eq!(
         r_bad_size.verify_chain_link(&r0),
         Err(HmnnWireError::InvalidRoster(
@@ -448,7 +457,8 @@ fn p1_proto_f10_origin_zero_and_invalid_quarter_and_split_count_rejected() {
     let base_pub = (Scalar::from(7u64) * RISTRETTO_BASEPOINT_POINT)
         .compress()
         .to_bytes();
-    let cert = DelegationCert::create_signed(home, 2, 3, oct, oct + 1, 2_500, base_pub, &root_sk).unwrap();
+    let cert =
+        DelegationCert::create_signed(home, 2, 3, oct, oct + 1, 2_500, base_pub, &root_sk).unwrap();
     let policy = StampTrustPolicy {
         cell_id: home,
         root_stamp_pub: root_sk.verifying_key().to_bytes(),
@@ -458,7 +468,14 @@ fn p1_proto_f10_origin_zero_and_invalid_quarter_and_split_count_rejected() {
         revoked_roaming_origins: &[],
     };
     assert_eq!(
-        cert.verify_for_stamp_request_with_policy(&policy, &home, StampPurpose::Postage, oct, Some(2), now),
+        cert.verify_for_stamp_request_with_policy(
+            &policy,
+            &home,
+            StampPurpose::Postage,
+            oct,
+            Some(2),
+            now
+        ),
         Err(HmnnWireError::InvalidStamp(
             "DelegationCert server_id revoked in cell/directory"
         ))
@@ -476,7 +493,8 @@ fn p1_fix_round_overlap_grace_blinded_request_finalized_qc_and_fed_roster_issued
     let base_pub = (Scalar::from(9u64) * RISTRETTO_BASEPOINT_POINT)
         .compress()
         .to_bytes();
-    let cert = DelegationCert::create_signed(home, 1, 1, oct, oct, 2_500, base_pub, &prev_root).unwrap();
+    let cert =
+        DelegationCert::create_signed(home, 1, 1, oct, oct, 2_500, base_pub, &prev_root).unwrap();
     let policy = StampTrustPolicy {
         cell_id: home,
         root_stamp_pub: new_root.verifying_key().to_bytes(),
@@ -487,19 +505,42 @@ fn p1_fix_round_overlap_grace_blinded_request_finalized_qc_and_fed_roster_issued
     };
     // Within +7d grace (Nov 2) -> accepted
     assert!(cert
-        .verify_for_stamp_request_with_policy(&policy, &home, StampPurpose::Postage, oct, Some(1), nov_start + 86_400)
+        .verify_for_stamp_request_with_policy(
+            &policy,
+            &home,
+            StampPurpose::Postage,
+            oct,
+            Some(1),
+            nov_start + 86_400
+        )
         .is_ok());
     // Past +7d grace (Nov 8) -> rejected by UTC stamp window
     assert_eq!(
-        cert.verify_for_stamp_request_with_policy(&policy, &home, StampPurpose::Postage, oct, Some(1), nov_start + 7 * 86_400),
+        cert.verify_for_stamp_request_with_policy(
+            &policy,
+            &home,
+            StampPurpose::Postage,
+            oct,
+            Some(1),
+            nov_start + 7 * 86_400
+        ),
         Err(HmnnWireError::InvalidStamp(
             "requested epoch_month is outside current/grace UTC stamp window"
         ))
     );
     // Past +7d grace with cert spanning Nov also rejected on overlap (cert_valid_until_month > until_month)
-    let cert_nov = DelegationCert::create_signed(home, 1, 1, oct, oct + 1, 2_500, base_pub, &prev_root).unwrap();
+    let cert_nov =
+        DelegationCert::create_signed(home, 1, 1, oct, oct + 1, 2_500, base_pub, &prev_root)
+            .unwrap();
     assert_eq!(
-        cert_nov.verify_for_stamp_request_with_policy(&policy, &home, StampPurpose::Postage, oct + 1, Some(1), nov_start + 86_400),
+        cert_nov.verify_for_stamp_request_with_policy(
+            &policy,
+            &home,
+            StampPurpose::Postage,
+            oct + 1,
+            Some(1),
+            nov_start + 86_400
+        ),
         Err(HmnnWireError::InvalidSignature)
     );
     // OnboardingManifest (cert_valid_until_month == None) remains strict after month rollover
@@ -523,7 +564,9 @@ fn p1_fix_round_overlap_grace_blinded_request_finalized_qc_and_fed_roster_issued
     bad_req[16..48].fill(0xFF);
     assert_eq!(
         BlindedClauseRequest::from_bytes(&bad_req),
-        Err(HmnnWireError::InvalidStamp("non-canonical blinded challenge scalar"))
+        Err(HmnnWireError::InvalidStamp(
+            "non-canonical blinded challenge scalar"
+        ))
     );
 
     // 3. Finalized SnapshotPageResponse rejects mismatched commit_qc entry_hash / slot
@@ -574,7 +617,13 @@ fn p1_fix_round_overlap_grace_blinded_request_finalized_qc_and_fed_roster_issued
     g_pubs.sort();
     let g_sk_refs: Vec<SigningKey> = g_pubs
         .iter()
-        .map(|p| g_sks.iter().find(|s| &s.verifying_key().to_bytes() == p).unwrap().clone())
+        .map(|p| {
+            g_sks
+                .iter()
+                .find(|s| &s.verifying_key().to_bytes() == p)
+                .unwrap()
+                .clone()
+        })
         .collect();
     let mut fed0 = FederationRoster {
         federation_id: [0x55; 32],
@@ -589,7 +638,9 @@ fn p1_fix_round_overlap_grace_blinded_request_finalized_qc_and_fed_roster_issued
         },
     };
     let d0 = fed0.roster_hash().unwrap();
-    let pairs0: Vec<(usize, [u8; 64])> = (0..3).map(|i| (i, g_sk_refs[i].sign(&d0).to_bytes())).collect();
+    let pairs0: Vec<(usize, [u8; 64])> = (0..3)
+        .map(|i| (i, g_sk_refs[i].sign(&d0).to_bytes()))
+        .collect();
     fed0.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(3, pairs0).unwrap();
     let mut fed1 = FederationRoster {
         federation_id: [0x55; 32],
@@ -604,7 +655,9 @@ fn p1_fix_round_overlap_grace_blinded_request_finalized_qc_and_fed_roster_issued
         },
     };
     let d1 = fed1.roster_hash().unwrap();
-    let pairs1: Vec<(usize, [u8; 64])> = (0..3).map(|i| (i, g_sk_refs[i].sign(&d1).to_bytes())).collect();
+    let pairs1: Vec<(usize, [u8; 64])> = (0..3)
+        .map(|i| (i, g_sk_refs[i].sign(&d1).to_bytes()))
+        .collect();
     fed1.gov_quorum_sigs = QuorumSigBundle::from_indexed_sigs(3, pairs1).unwrap();
     assert_eq!(
         fed1.verify_transition(&fed0, &[]),

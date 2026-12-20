@@ -158,9 +158,7 @@ impl RoamingIssuerCert {
         )?;
         let now_month = epoch_month_of_utc_secs(now_utc_secs)?;
         if self.valid_until_month < now_month {
-            return Err(HmnnWireError::InvalidStamp(
-                "RoamingIssuerCert is expired",
-            ));
+            return Err(HmnnWireError::InvalidStamp("RoamingIssuerCert is expired"));
         }
         policy
             .verify_root_sig_with_overlap(
