@@ -1,14 +1,14 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money (HuMoCo) Logo" width="84" />
+<img src="https://raw.githubusercontent.com/Human-Money-Project/.github/main/profile/assets/logo-256.png" alt="Human Money Logo" width="84" />
 
 # `humoco-proto` — Shared Layer-2 Wire & Verifier Kernel
 
-**Version:** `0.3.0` · **Safety:** `#![forbid(unsafe_code)]` · `#![deny(missing_docs)]` · **`wasm32`-clean** · **License:** Apache-2.0
+**Version:** `0.3.3` · **Safety:** `#![forbid(unsafe_code)]` · `#![deny(missing_docs)]` · **`wasm32`-clean** · **License:** Apache-2.0
 
 </div>
 
-`humoco-proto` is the single source of truth for Layer-2 wire formats, cryptographic domain separators, quarterly retention math, and zero-trust verifiers in the **Human Money (HuMoCo)** ecosystem. By sharing one audited Rust kernel across clients and servers — with zero unsafe code and full `wasm32-unknown-unknown` portability — both Launch v1.0 Sync-Locks and Phase-2 Notary Cells verify identical bytes everywhere.
+`humoco-proto` is the single source of truth for Layer-2 wire formats, cryptographic domain separators, quarterly retention math, and zero-trust verifiers in the **Human Money** ecosystem. By sharing one audited Rust kernel across clients and servers — with zero unsafe code and full `wasm32-unknown-unknown` portability — both Launch v1.0 Sync-Locks and Phase-2 Notary Cells verify identical bytes everywhere.
 
 ---
 
@@ -32,10 +32,10 @@
 
 ## Ecosystem Consumers
 
-- [`human-money-core`](https://github.com/Human-Money-Project/human-money-core) (`human_money_core` `0.8.0`) — L1/L2 client & WASM bridge
-- [`humoco-sync`](https://github.com/Human-Money-Project/humoco-sync) (`humoco-sync-server` `0.4.1`) — Rust daemon (`php/` mirrors wire parity in PHP ≥ 8.1)
-- [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) (`2.0.0-alpha.1`) — Phase-2 cooperative notary cells
-- [`human-money-app`](https://github.com/Human-Money-Project/human-money-app) (`0.9.1`) — Desktop & Mobile (Android) Tauri v2 client
+- [`human-money-core`](https://github.com/Human-Money-Project/human-money-core) (`human_money_core` `0.8.6`) — L1/L2 client & WASM bridge
+- [`human-money-postbox`](https://github.com/Human-Money-Project/human-money-postbox) (`human-money-postbox` `0.4.16`) — Rust daemon (`php/` mirrors wire parity in PHP ≥ 8.1)
+- [`human-money-node`](https://github.com/Human-Money-Project/human-money-node) (`2.0.0-alpha.4`) — Phase-2 cooperative notary cells
+- [`human-money-app`](https://github.com/Human-Money-Project/human-money-app) (`0.12.1`) — Desktop & Mobile (Android) Tauri v2 client
 
 ---
 

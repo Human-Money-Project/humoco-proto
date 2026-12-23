@@ -1,8 +1,8 @@
 [package]
 name = "humoco-proto"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
-description = "Canonical wire protocol, DTOs, and zero-trust verifiers for HuMoCo Layer 2"
+description = "Canonical wire protocol, DTOs, and zero-trust verifiers for Human Money Layer 2"
 license = "Apache-2.0"
 
 [dependencies]
